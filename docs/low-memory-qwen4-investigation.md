@@ -581,3 +581,87 @@ A checagem de `isHostMemoryMappable` é um gate decisivo: mesmo com a extensão 
 - **Ainda desconhecido:** se a importação de uma região grande preserva a residência sob demanda ou causa pressão/pinning incompatível com os ~10 GB de RAM disponíveis.
 
 Não rebaixar o staging limitado como fallback até que o teste real seja aprovado.
+
+
+## Atualização da investigação — Xe userptr, pinning e fault mode (2026-12-09)
+
+Inspeção do caminho Linux/Xe no Intel Compute Runtime e do código do kernel Linux Xe. Esta seção refina a conclusão anterior: o caminho MAP_USERPTR não implica necessariamente pin permanente de toda a região; o comportamento depende do modo da VM. Nenhum fonte do ArcAngel foi alterado.
+
+### 1. Caminho de importação no runtime Intel (Linux)
+
+Arquivos oficiais:
+- `shared/source/memory_manager/unified_memory_manager.cpp`
+- `shared/source/memory_manager/memory_manager.cpp`
+- `shared/source/os_interface/linux/drm_memory_manager.cpp`
+- `shared/source/os_interface/linux/xe/ioctl_helper_xe.cpp`
+
+Fluxo observado:
+1. External Memory Mapping define o endereço original como `hostptr` e marca `isExternalMemmapAllocation`.
+2. `SVMAllocsManager::createUnifiedMemoryAllocation()` reconhece o ponteiro externo e chama `allocateGraphicsMemoryWithProperties(..., externalPtr)`.
+3. `MemoryManager::createMultiGraphicsAllocationInSystemMemoryPool()` usa `createGraphicsAllocationFromExistingStorage()` com `allocateMemory=false`.
+4. O caminho Linux cria GraphicsAllocation sobre o endereço fornecido; o gerenciador de host pointer prepara fragmentos e objetos de buffer.
+5. `DrmMemoryManager::allocUserptr()` registra o endereço no helper Xe.
+6. O helper Xe associa o endereço ao GPU VA no bind e emite `DRM_XE_VM_BIND_OP_MAP_USERPTR`.
+
+No Xe helper atual, `DrmIoctl::gemUserptr` não cria um GEM object real por ioctl: chama `updateBindInfo(userPtr)` e guarda o endereço. Mais tarde `xeVmBind()` reconhece esse endereço e transforma a operação em `MAP_USERPTR`, com `obj=0` e o endereço de usuário no campo `obj_offset/userptr`.
+
+Links:
+- https://github.com/intel/compute-runtime/blob/master/shared/source/memory_manager/unified_memory_manager.cpp
+- https://github.com/intel/compute-runtime/blob/master/shared/source/memory_manager/memory_manager.cpp
+- https://github.com/intel/compute-runtime/blob/master/shared/source/os_interface/linux/drm_memory_manager.cpp
+- https://github.com/intel/compute-runtime/blob/master/shared/source/os_interface/linux/xe/ioctl_helper_xe.cpp
+
+### 2. A distinção decisiva: VM normal versus fault mode
+
+No kernel Linux Xe, `xe_vma_userptr_pin_pages()`:
+- calcula `num_pages` com base no tamanho completo da VMA userptr;
+- chama `get_user_pages_fast()` para obter as páginas do intervalo;
+- constrói scatter-gather table e faz `dma_map_sgtable()`;
+- libera as referências temporárias de página após montar o mapeamento DMA.
+
+O código também usa MMU interval notifier para detectar invalidação e repin. Portanto, não é correto descrever isso simplesmente como pin permanente: as páginas não são mantidas como pin permanente pela VMA após esse caminho; a validade do mapeamento é acompanhada e refeita quando necessário.
+
+**Mas** em VM sem fault mode, o pin/repin abrange o intervalo inteiro da VMA userptr, e isso pode trazer páginas do arquivo inteiro para o caminho DMA de uma vez. Isso é incompatível com a suposição de que um único import de 12,8 GB automaticamente mantém somente os especialistas usados em RAM.
+
+No modo fault mode, o kernel Xe trata page faults recuperáveis. O documento da arquitetura Xe afirma que o driver usa recoverable page faults para isso. Esse modo pode permitir que o mapeamento seja materializado por demanda, mas precisa ser validado para userptr/mmap e para a versão real do kernel.
+
+Fontes:
+- Kernel Xe `xe_vm.c`: https://code.googlesource.com/linux/torvalds/linux/+/586b5dfb51b962c1b6c06495715e4c4f76a7fc5a/drivers/gpu/drm/xe/xe_vm.c
+- Kernel Xe VM documentation: https://code.googlesource.com/linux/torvalds/linux/+/586b5dfb51b962c1b6c06495715e4c4f76a7fc5a/drivers/gpu/drm/xe/xe_vm_doc.h
+- DRM Xe UAPI: https://www.kernel.org/doc/html/latest/gpu/driver-uapi.html
+
+### 3. O runtime Intel tenta habilitar fault mode automaticamente quando suportado
+
+No runtime:
+- `IoctlHelperXe::isPageFaultSupported()` testa a criação de VM com `DRM_XE_VM_CREATE_FLAG_LR_MODE | DRM_XE_VM_CREATE_FLAG_FAULT_MODE`.
+- `Drm::createDrmVm()` calcula `enablePageFault = hasPageFaultSupport() && useVmBind`.
+- `getFlagsForVmCreate()` inclui `DRM_XE_VM_CREATE_FLAG_FAULT_MODE` quando `enablePageFault` é verdadeiro (ou quando debugging está ativo).
+
+Logo, o comportamento no sistema do usuário depende de o runtime instalado detectar suporte ao flag e criar a VM com fault mode. Não basta saber que o kernel é 7.0 ou que o driver é `xe`.
+
+Links:
+- https://github.com/intel/compute-runtime/blob/master/shared/source/os_interface/linux/drm_neo.cpp
+- https://github.com/intel/compute-runtime/blob/master/shared/source/os_interface/linux/xe/ioctl_helper_xe.cpp
+
+### 4. Consequência de arquitetura para ArcAngel
+
+Atualização da hipótese A:
+- **Importar o arquivo inteiro uma vez:** simples para os ponteiros dos kernels, mas potencialmente perigoso se a VM não estiver em fault mode; pode solicitar páginas de todo o intervalo userptr.
+- **Importar regiões menores e não sobrepostas:** permite limitar o intervalo associado a cada mapeamento, mas exige gerenciador de regiões alinhadas a página, sincronização de bind/unbind e garantia de que nenhum kernel ainda use o intervalo removido.
+- **Fault mode:** é a alternativa mais interessante para preservar o modelo de ponteiro direto e explorar residência por demanda, desde que esteja realmente habilitado e que userptr de arquivo mmap seja suportado no sistema.
+- **Staging limitado:** continua sendo fallback mais explícito e previsível, sem depender de page faults de GPU para ler o arquivo.
+
+O modo fault pode eliminar a necessidade de mapear todos os especialistas de uma vez, mas ainda não prova que a memória fique dentro do orçamento de 10 GB. A página de arquivo acessada pode permanecer no page cache; a GPU pode disparar muitos faults; e a política de reclaim/repin pode afetar latência.
+
+### 5. Próximo teste necessário no sistema real
+
+Antes de qualquer integração no loader:
+1. Identificar a versão real de `libze_loader`, Level Zero runtime e Intel Compute Runtime carregados pelo processo.
+2. Confirmar a extensão `ZE_extension_external_memmap_sysmem` e sua versão.
+3. Confirmar se o VM criado está com `DRM_XE_VM_CREATE_FLAG_FAULT_MODE` habilitado (log do runtime ou instrumentação mínima).
+4. Fazer teste com mmap read-only pequeno, depois aumentar gradualmente.
+5. Medir RSS/PSS, `/proc/<pid>/smaps`, page faults, MemAvailable e latência fria/quente.
+6. Testar o mesmo intervalo com fault mode ativo e inativo, se houver forma segura de selecionar ambos.
+7. Só então avaliar uma região real de especialista.
+
+**Conclusão provisória:** o caminho Level Zero External Memory Mapping + Xe MAP_USERPTR é tecnicamente coerente com o objetivo, mas a propriedade de baixa RAM depende criticamente do fault mode e do comportamento real do kernel/runtime. Não se deve assumir que mmap import sozinho fornece cache sob demanda.
