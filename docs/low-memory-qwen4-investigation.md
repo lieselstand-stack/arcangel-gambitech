@@ -259,3 +259,100 @@ Se a importação funcionar, o próximo passo é medir se a leitura remota por k
 A extensão Level Zero External Memory Mapping é a primeira pista concreta que pode permitir manter os especialistas em mmap e ainda apresentar ao dispositivo endereços importados. Ela é potencialmente mais conservadora que reescrever imediatamente os kernels para ler de buffers de staging.
 
 Entretanto, o ponto decisivo permanece experimental: a documentação não garante importação de memória mmap em qualquer driver. Mesmo que a importação funcione, ainda é preciso medir o custo de page faults, residência de páginas, pinned memory real e desempenho de leituras aleatórias/coalescidas. Não considerar a hipótese validada até passar pelo teste mínimo na Arc B580.
+
+
+## Atualização da investigação — integração SYCL/Level Zero e validação da extensão (2026-12-09)
+
+Pesquisa complementar em documentação oficial Intel/Level Zero. Nenhuma implementação foi feita.
+
+### 1. O ArcAngel pode obter os handles nativos sem abandonar SYCL
+
+A documentação Intel oneAPI 2026-0 para o backend Level Zero descreve:
+- Inclusão de `level_zero/ze_api.h` seguida de `sycl/ext/oneapi/backend/level_zero.hpp`.
+- `sycl::get_native<sycl::backend::ext_oneapi_level_zero>(obj)` para obter handles Level Zero dos objetos SYCL suportados, incluindo platform, device, context, queue e event.
+- O handle nativo de contexto pode ser usado nas chamadas Level Zero, desde que respeitadas as regras de ownership/lifetime e sincronização do backend.
+
+Fonte: https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2026-0/intel-oneapi-level-zero-backend-specification.html
+
+**Implicação:** em princípio, o teste de External Memory Mapping pode ser escrito como um pequeno módulo de interoperabilidade dentro do projeto SYCL existente, sem reescrever filas/kernels em Level Zero. A obtenção do handle não transfere ownership do objeto SYCL. O código precisa manter o contexto SYCL vivo e seguir as regras de uso concorrente dos handles nativos.
+
+### 2. Verificação da extensão no driver
+
+A API Level Zero oferece `zeDriverGetExtensionProperties` para enumerar as extensões expostas pelo driver.
+
+Antes de chamar a extensão, o teste deve:
+1. Obter o driver associado ao platform SYCL via `get_native(platform)`.
+2. Enumerar as extensões desse driver com `zeDriverGetExtensionProperties`.
+3. Verificar a presença da extensão External Memory Mapping e sua versão suportada.
+4. Somente então preparar o descritor `ze_external_memmap_sysmem_ext_desc_t` e chamar `zeMemAllocHost`.
+
+A extensão foi introduzida no Level Zero 1.14, mas isso não significa que toda versão de runtime/driver instalada a exponha. A presença deve ser consultada em runtime; não inferir suporte apenas pelo header instalado ou pela versão do oneAPI.
+
+Fonte: https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/api/apis/driver.html
+
+### 3. Importação do mmap: requisitos e cuidados
+
+Segundo a especificação:
+- O intervalo importado precisa ter início e tamanho alinhados ao tamanho de página do sistema.
+- O descritor é encadeado no `pNext` de `ze_host_mem_alloc_desc_t`.
+- A memória do arquivo é read-only; o descritor de alocação deve incluir `ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY`.
+- Após sucesso, o endereço retornado deve ser o mesmo do mmap.
+- `zeMemGetAllocProperties` deve indicar `ZE_MEMORY_TYPE_HOST_IMPORTED`.
+- O intervalo mmap original deve permanecer válido até depois de `zeMemFree`.
+- Não criar imports sobrepostos.
+- A documentação não garante suporte a mmap; o driver pode rejeitar com `ZE_RESULT_ERROR_INVALID_ARGUMENT`.
+
+### 4. Atenção ao custo real de memória
+
+Mesmo se a importação for aceita, isso não prova que o objetivo de RAM foi alcançado:
+- O driver pode precisar fixar/reservar páginas para permitir acesso do dispositivo.
+- A extensão cria mapeamentos de página para o dispositivo, mas a especificação consultada não promete que as páginas permaneçam não residentes ou não pinned.
+- O kernel pode causar page faults e leituras de páginas do arquivo sob demanda, mas a política efetiva de residência deve ser medida.
+- Importar o shard inteiro pode produzir um consumo de RAM/pinned muito maior que importar apenas janelas de especialistas. O teste inicial deve usar uma região pequena e, depois, regiões por tensor ou janela, nunca importar dezenas de GB sem medir.
+
+**Não confundir** endereço virtual preservado com residência física sob demanda: são propriedades distintas.
+
+### 5. Protocolo de teste atualizado
+
+O primeiro protótipo deve ser um executável isolado, sem tocar no loader Qwen4:
+1. Inicializar SYCL e confirmar que o backend selecionado é Level Zero.
+2. Obter driver/context/device nativos.
+3. Enumerar e confirmar a extensão External Memory Mapping.
+4. Criar arquivo de teste e fazer mmap read-only de região page-aligned.
+5. Importar a região via `zeMemAllocHost` e o descritor da extensão, usando a flag read-only.
+6. Verificar ponteiro idêntico e `ZE_MEMORY_TYPE_HOST_IMPORTED`.
+7. Submeter kernel SYCL de checksum sobre posições distribuídas da região.
+8. Comparar checksum GPU/CPU.
+9. Medir latência, throughput e crescimento de RSS/PSS/pinned (na medida em que o driver/OS expuser métricas úteis).
+10. Chamar `zeMemFree` para remover o mapeamento do dispositivo.
+11. Somente depois executar `munmap` e fechar o arquivo.
+
+O teste precisa contemplar:
+- extensão ausente;
+- extensão presente, mas mmap recusado;
+- importação bem-sucedida;
+- leitura de páginas frias e quentes;
+- regiões pequenas e crescentes;
+- cleanup após erro parcial.
+
+### 6. Hipótese de arquitetura refinada
+
+Há agora duas opções que devem ser comparadas experimentalmente:
+
+**A. Importação direta mmap → Level Zero host-imported**
+- Mantém o endereço original e pode permitir que os kernels fused leiam os dados sem copiar para um buffer pinned separado.
+- Menor alteração potencial no contrato de ponteiros de `DCache`/kernels.
+- Riscos: suporte do driver ao mmap, custo de importação, page faults, residência/pinning e lifetime rigoroso.
+
+**B. mmap → staging pinned limitado → cache GPU**
+- Usa o arquivo como backing store e copia apenas especialistas necessários para um buffer pinned pequeno, depois para a cache GPU.
+- Mais previsível em termos de acesso SYCL, mas exige adaptar os caminhos de cópia/execução e sincronização para não serializar o decode.
+- Evita depender da importação direta de mmap, mas pode acrescentar cópias e CPU overhead.
+
+A opção A merece um teste mínimo antes de projetar mudanças grandes na B. Se falhar ou tiver custo de memória inaceitável, B continua como fallback arquitetural. Nenhuma das duas está validada.
+
+### 7. Referências externas adicionais
+
+- Intel oneAPI Level Zero Backend Specification 2026-0: https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2026-0/intel-oneapi-level-zero-backend-specification.html
+- Level Zero Driver API — `zeDriverGetExtensionProperties`: https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/api/apis/driver.html
+- Level Zero External Memory Mapping Extension: https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/EXT_ExternalMemMap.html
