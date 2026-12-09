@@ -507,3 +507,77 @@ A ordem de menor risco continua sendo:
 5. Validar separadamente decode fused, caminho de referência e prefill antes de chamar o modo de utilizável.
 
 O objetivo continua sendo executar Qwen4-35B-A3B UD-Q2_K_XL com o orçamento combinado de aproximadamente 11–11,5 GB de VRAM e 10 GB de RAM disponível. Nenhuma medição real de mmap import foi feita ainda.
+
+
+## Atualização da investigação — implementação Intel da External Memory Mapping (2026-12-09)
+
+Pesquisa no repositório oficial `intel/compute-runtime`. Esta descoberta torna a hipótese mais concreta, mas ainda não valida a versão instalada na máquina do usuário. Nenhum código do ArcAngel foi alterado.
+
+### 1. Documento experimental da Intel menciona explicitamente mmap e acesso direto por kernel
+
+Arquivo oficial:
+https://github.com/intel/compute-runtime/blob/master/level_zero/doc/experimental_extensions/EXTERNAL_MEMMAP_SYSMEM.md
+
+O documento descreve `ze_external_memmap_sysmem` como uma forma de mapear uma alocação de host já existente — cita `malloc`, `aligned_alloc`, `mmap` e buffers de frameworks — para uma alocação USM host, sem cópia. Ele afirma que o ponteiro USM resultante referencia as mesmas páginas físicas e é diretamente acessível pela CPU e GPU.
+
+O exemplo documentado:
+- consulta `zeDriverGetExtensionProperties` pelo nome `ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME`;
+- monta `ze_external_memmap_sysmem_ext_desc_t` em `pNext` de `ze_host_mem_alloc_desc_t`;
+- chama `zeMemAllocHost`;
+- passa o ponteiro resultante diretamente como argumento de kernel;
+- libera a importação com `zeMemFree` antes de liberar a alocação original.
+
+O próprio documento lista limitações:
+- endereço e tamanho precisam estar alinhados a um page size suportado pelo dispositivo;
+- a memória precisa estar committed e ser mapeável pelo driver;
+- a aplicação continua responsável pelo backing store e pelo lifetime;
+- o descritor só vale para `zeMemAllocHost`, não para `zeMemAllocDevice` nem `zeMemAllocShared`.
+
+**Importante:** o arquivo está na seção `experimental_extensions` do repositório do Compute Runtime. É evidência da implementação/documentação Intel, não garantia de que toda versão distribuída do driver tenha o recurso habilitado.
+
+### 2. O código-fonte atual do Compute Runtime contém um caminho específico para esse descritor
+
+Arquivo:
+https://github.com/intel/compute-runtime/blob/master/level_zero/core/source/context/context.cpp
+
+Em `Context::allocHostMem`, quando `lookupTable.isExternalMemmapSystem`:
+- valida alinhamento em uma condição específica de import não alinhado;
+- chama `MemoryManager::isHostMemoryMappable(pointer, size, writable)`;
+- configura o endereço original como `hostptr`;
+- marca a alocação como `isExternalMemmapAllocation`;
+- cria a alocação USM via `svmAllocsManager->createUnifiedMemoryAllocation`;
+- retorna o mesmo endereço lógico ou falha com `ZE_RESULT_ERROR_INVALID_ARGUMENT`.
+
+O parser do descritor fica em:
+https://github.com/intel/compute-runtime/blob/master/level_zero/core/source/helpers/properties_parser.h
+
+Isso confirma que não é apenas uma estrutura declarada nos headers: há um ramo real de tratamento no código do runtime. A aceitação concreta do intervalo ainda depende de `isHostMemoryMappable`, do driver e do dispositivo.
+
+### 3. Como interpretar a documentação genérica versus a documentação Intel
+
+A especificação Level Zero genérica diz que heap/stack/global são suportados e que outros tipos de memória, incluindo mmap, dependem de plataforma/driver e não são garantidos:
+https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/EXT_ExternalMemMap.html
+
+O documento experimental do Intel Compute Runtime inclui mmap explicitamente entre as origens suportadas. Não há contradição necessária: a especificação deixa a garantia aberta para o driver; o runtime Intel documenta uma implementação que pretende aceitar esse tipo de backing, sujeita à validação interna de mapeabilidade.
+
+### 4. Consequência para o experimento ArcAngel
+
+A hipótese A (mmap GGUF → Level Zero imported host USM → kernel) merece continuar como primeiro experimento. O teste mínimo deve ser ajustado para:
+1. consultar o nome de extensão exato `ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME`;
+2. verificar a versão reportada pelo driver;
+3. testar primeiro uma região criada por `mmap(PROT_READ)`, read-only, page-aligned;
+4. chamar `zeMemAllocHost` e registrar o retorno e `zeMemGetAllocProperties`;
+5. executar kernel de checksum lendo o ponteiro importado;
+6. verificar cleanup `zeMemFree` antes de `munmap`;
+7. medir RSS/PSS e comportamento de páginas frias/quentes.
+
+A checagem de `isHostMemoryMappable` é um gate decisivo: mesmo com a extensão anunciada, um intervalo específico pode ser recusado. Não assumir que a B580 ou a versão Mesa/Level Zero local aceita o arquivo mmap apenas porque o código atual do repositório Intel implementa o descritor.
+
+### 5. Estado da hipótese após a pesquisa
+
+- **Documentado pelo runtime Intel:** mmap é uma origem prevista pela extensão experimental.
+- **Confirmado no código-fonte do runtime:** existe ramo de alocação que valida mapeabilidade e cria USM host importado.
+- **Ainda desconhecido:** se a versão de Level Zero/Compute Runtime instalada na B580 anuncia a extensão, aceita um mmap read-only de arquivo GGUF e mantém consumo de RAM dentro do orçamento.
+- **Ainda desconhecido:** se a importação de uma região grande preserva a residência sob demanda ou causa pressão/pinning incompatível com os ~10 GB de RAM disponíveis.
+
+Não rebaixar o staging limitado como fallback até que o teste real seja aprovado.
