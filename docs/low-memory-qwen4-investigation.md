@@ -97,3 +97,76 @@ Importante: RAM e VRAM formam uma hierarquia prática de armazenamento para o mo
 ## Regra de segurança do trabalho
 
 Nenhuma alteração de código-fonte, build ou comportamento padrão deve ser feita durante esta fase de investigação. Documentar descobertas e incertezas. Qualquer mudança futura deve ser pequena, opt-in, testável e reversível.
+
+
+## Atualização da investigação — fluxo fused, CPU MoE e repack (2026-12-09)
+
+Esta seção registra descobertas verificadas diretamente nos arquivos atuais da branch `main`. Nenhum código-fonte foi alterado.
+
+### 1. Fluxo dos ponteiros no caminho fused
+
+Arquivos/trechos inspecionados: `src/qwen4.cpp`, especialmente `DCache`, `topk_body`, `k_ftopk2`, `k_fill`, `k_fgu5`, `k_fdown5` e a inicialização de `hptr_dev_`.
+
+- `DCache::hp` é documentado no código como uma tabela de ponteiros para especialistas em memória host pinned.
+- Na inicialização do Engine, é construída uma tabela host com três ponteiros por especialista: gate, up e down. Essa tabela é copiada para `hptr_dev_`, alocada com `sycl::malloc_device`.
+- O roteamento/cache escolhe, por especialista, entre:
+  - endereço do slot na cache VRAM, quando já está residente/admitido; ou
+  - os ponteiros host da tabela `C.hp`, quando não está no cache.
+- Portanto, os arrays `pg`, `pu` e `pd` enviados aos kernels podem apontar para VRAM ou para a origem host pinned, conforme o estado do cache.
+- Em `k_fgu5`, quando o especialista foi admitido naquele passo, `csrc` indica as fontes host e o kernel copia linhas gate/up para o slot enquanto executa o cálculo; a região de down é copiada em grupos de trabalho próprios.
+- `k_fdown5` consome os ponteiros `pd` selecionados. O fluxo fused não é simplesmente uma cópia host->device seguida de cálculo: ele sobrepõe/integra cópias e computação.
+- `k_fill` também copia dados diretamente da origem host para slots do cache. O comentário do código explicita que a origem é pinned host memory e que os kernels fazem zero-copy reads nos caminhos correspondentes.
+
+**Consequência para o desenho low-RAM:** substituir os ponteiros da origem por mmap cru não é uma alteração local de alocador. É necessário preservar a semântica de acesso esperada por todos os kernels que leem a origem host e pelos caminhos de cópia/admissão. O candidato mais conservador continua sendo manter o backing mmap e introduzir staging pinned limitado, mas ainda falta mapear todos os caminhos e medir o custo de serialização/overlap.
+
+### 2. CPU MoE: incompatibilidade confirmada para o Q2 atual
+
+Arquivo inspecionado: `src/qwen4_cpu.cpp`.
+
+- `CpuMoe::supports(g, d)` exige AVX2, FMA e F16C.
+- Para gate/up, aceita somente `Q4_KE` ou `Q5_KE`.
+- Para down, aceita somente `Q4_KE`, `Q5_KE` ou `Q6_KE`.
+- O código de `CpuMoe::run` lê os ponteiros de especialistas de `Layer` e executa kernels CPU próprios para esses layouts.
+- No construtor do Engine, a criação de `CpuMoe` depende da compatibilidade de todos os formatos das camadas.
+
+**Conclusão confirmada:** o fallback CPU atual não suporta os especialistas Q2 repacked como `IQ3_XXSR`, `IQ3_SR` e `IQ4_XSR`. Não se deve contar com CPU MoE como válvula de escape para esse modelo sem implementar e validar novos kernels/formats CPU. O caminho de baixa RAM deve ser pensado inicialmente como GPU + cache + origem em disco/staging, não como offload automático para CPU.
+
+### 3. Repack: bytes preservados, mas layout muda
+
+Arquivo inspecionado: `src/qwen4.cpp`, funções `repack_experts` e `repack_experts_k`.
+
+- `repack_experts` reorganiza os planos/blocos dos formatos IQ3_XXS, IQ3_S e IQ4_XS. Os tamanhos por bloco usados no código são 98, 110 e 136 bytes, respectivamente.
+- `repack_experts_k` reorganiza Q4_K/Q5_K/Q6_K em layouts internos Q4_KE/Q5_KE/Q6_KE.
+- Os destinos são escritos em buffers de mesmo tamanho calculado por matriz; a transformação é uma reorganização de bytes para o layout consumido pelos kernels, não uma nova quantização.
+- O loader atual escolhe esses repacks em runtime e grava os IDs internos em `Wt::ktype`.
+
+**Implicação:** reutilizar as funções C++ existentes num conversor offline continua sendo preferível a reimplementar os detalhes binários em Python. Ainda é preciso projetar o writer e os metadados de identificação/versão do formato customizado.
+
+### 4. GGUF e formatos internos: ponto a resolver antes do writer
+
+Arquivos inspecionados: `src/gguf_file.cpp`, `src/gguf_file.h` e `src/quant.h`.
+
+- O leitor GGUF valida cada tipo de tensor por `type_info()` antes de associar os dados.
+- `src/gguf_file.h` declara explicitamente o leitor como read-only GGUF v3.
+- `src/quant.h` reconhece alguns formatos internos/R, como `IQ3_XXSR`, `IQ3_SR`, `IQ4_XSR` e `Q4_KE` em partes do código, mas o `type_info()` do parser GGUF não os reconhece atualmente.
+- A função `shape()` de `quant.h` também não equivale ao registro de tipos do parser; reconhecer um layout nos kernels não significa que o leitor GGUF aceite seu ID.
+
+**Pergunta de arquitetura ainda aberta:** preservar o ID GGUF original e sinalizar por metadados que o payload está em layout ArcAngel, ou usar IDs privados e estender explicitamente o parser. A primeira opção evita que o cabeçalho declare um tipo GGUF incompatível com o payload, mas exige que o loader selecione a interpretação correta com base em metadados confiáveis. A segunda torna o tipo explícito, mas amplia a divergência do GGUF padrão. Não escolher ainda: primeiro verificar o dispatch completo de `type` versus `ktype`, validação de tamanhos e compatibilidade do writer.
+
+### 5. Ownership e lifetime dos shards
+
+Arquivo inspecionado: `src/qwen4.h` e o final do construtor de `Model` em `src/qwen4.cpp`.
+
+- `Model` mantém `std::unique_ptr<GgufFile> f0_, f1_`.
+- A tabela PLE permanece apontando para dados do segundo shard mapeado (`f1_`).
+- O destrutor do Model espera a fila SYCL e libera as alocações registradas; os objetos `GgufFile` continuam sendo membros do Model e seus mapeamentos são liberados no destrutor próprio.
+- Isso indica que o lifetime do mmap dos shards pode acompanhar o lifetime do Model, desde que novos ponteiros de especialistas não sobrevivam ao Model/às filas que os utilizam.
+
+### 6. Plano de investigação atualizado
+
+1. Mapear o caminho de referência além do fused e localizar todos os usos de `Wt::p`, `ktype`, `aux` e `aux2` para especialistas.
+2. Mapear o uso de `hptr_dev_`/tabelas de ponteiros no kernel e todos os caminhos de cópia, incluindo `k_fill`, `k_fgu5`, `k_fdown5` e modo de referência.
+3. Confirmar no backend Intel/Level Zero se há mecanismo suportado para registrar páginas mmap para acesso DMA/USM host; não assumir que `mmap` é equivalente a `malloc_host`.
+4. Caso registro direto não seja suportado ou não seja vantajoso, desenhar staging pinned limitado com sincronização e sobreposição explícitas.
+5. Só depois decidir entre metadados de layout customizado e IDs privados no GGUF; construir um teste pequeno de round-trip e validação de bytes antes de converter o modelo inteiro.
+6. Manter CPU MoE fora do escopo inicial, salvo se houver motivo concreto para implementar suporte Q2.
