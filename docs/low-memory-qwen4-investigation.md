@@ -440,3 +440,70 @@ Se os especialistas permanecerem como origem mmap importada para o dispositivo:
 - o loader não pode continuar a tratar o tensor como se já tivesse sido copiado e estivesse seguro para descarte.
 
 Essa é uma alteração de ownership/lifetime, não apenas uma troca de ponteiro.
+
+
+## Atualização da investigação — caminhos de referência, prompt e cópia de especialistas (2026-12-09)
+
+Inspeção adicional de `src/qwen4.cpp`, `src/qwen4.h`, `src/gguf_file.cpp` e `src/kernels.h`. Nenhum arquivo-fonte foi alterado.
+
+### 1. `Q4_FAST=0` não elimina a dependência de especialistas pinned
+
+O caminho de referência chega a `Engine::moe()`, que chama `route_small(il, 1, ...)`. Para até 16 tokens, `moe_b()` também pode usar `route_small()`.
+
+No caminho padrão de `route_small()`:
+- A tabela `hptr_dev_` contém ponteiros para gate/up/down de todos os especialistas.
+- O kernel de roteamento escolhe entre o slot da cache GPU e os ponteiros host de `hptr_dev_`.
+- Em cache miss, os kernels leem diretamente da memória host pinned.
+- O comentário do código reporta aproximadamente 11 GB/s para leituras zero-copy coalescidas nos layouts repacked.
+
+Com `Q4_HOST_ROUTE`, o host recebe os IDs, escolhe os especialistas e copia os misses para `stage_` via DMA antes dos kernels. Se o staging enche, o código pode voltar a apontar diretamente para a origem host; `Q4_ZC` também força a rota sem staging.
+
+**Conclusão:** `Q4_FAST=0` é útil como caminho de referência para validar resultados e isolar problemas, mas não é um modo low-RAM pronto. Tanto o zero-copy quanto o staging continuam usando `L.gate_exps.p`, `L.up_exps.p` e `L.down_exps.p` como origem; atualmente esses ponteiros apontam para os grandes buffers pinned criados no loader.
+
+### 2. O prefill/batched path também lê diretamente dos buffers de especialistas
+
+Em `moe_b()`, para batches maiores que 16 (ou quando `Q4_HOST_ROUTE` muda o fluxo), o código:
+- agrupa pares token/especialista no host;
+- usa slots da cache quando disponíveis;
+- usa a área de prompt staging `bstage_` quando há espaço e o prefetch não está ativo;
+- caso contrário, usa os ponteiros diretos `L.*_exps.p`;
+- copia os ponteiros resultantes para a tabela device usada pelos kernels.
+
+O prefetch de prompt também agenda cópias dos mesmos ponteiros para buffers de staging. Logo, um backing store mmap precisa atender não apenas o decode fused, mas também o prefill, o prefetch e o fallback de zero-copy. Um experimento que valide somente `route_small()` ainda não valida o runtime inteiro.
+
+### 3. A tabela de ponteiros é uma interface central de compatibilidade
+
+A tabela `hptr_dev_` é construída uma vez para todos os especialistas, com três ponteiros por especialista (gate, up, down), e passada aos caminhos de roteamento/cache. A implementação fused usa `DCache` com essa mesma tabela; `k_fill` e as rotinas de admissão fazem as cópias para a cache.
+
+Isso confirma uma possível fronteira de abstração para uma futura implementação:
+- preservar os endereços/pointers consumidos pelos kernels, se a importação Level Zero funcionar; ou
+- substituir a origem de cada cópia por um provedor que leia do mmap para staging pinned limitado, sem exigir que os kernels conheçam o formato do arquivo.
+
+Ainda não se deve escolher entre as duas. A segunda opção precisará lidar com cópias assíncronas e garantir que cada buffer de staging não seja sobrescrito antes de todos os comandos que o consomem terminarem.
+
+### 4. Verificação de cache depende da origem original
+
+`Engine::check_cache()` compara os bytes dos slots GPU diretamente com `L.*_exps.p`. Isso é uma boa ferramenta de validação para um backing store alternativo, desde que a origem permaneça acessível. Se a arquitetura passar a reutilizar staging temporário, o teste precisa comparar o conteúdo do slot com a região correta do arquivo (ou com checksum previamente calculado), e não com um buffer que já tenha sido reutilizado.
+
+### 5. Estado de memória do parser GGUF
+
+O parser atual:
+- faz `mmap(PROT_READ, MAP_PRIVATE)` do arquivo inteiro;
+- calcula offsets dos tensores a partir do cabeçalho e de `general.alignment` (padrão 32);
+- define `GgufTensor::data` como ponteiro direto para dentro do mmap;
+- calcula `n_bytes` usando a tabela de tipos GGUF padrão;
+- `release(p,n)` aplica `madvise(MADV_DONTNEED)` e `posix_fadvise(POSIX_FADV_DONTNEED)` somente às páginas inteiras internas ao intervalo, usando atualmente 4096 como tamanho de página.
+
+O parser não possui writer nem abstração de backing store. A rotina `release()` assume que o tensor já foi copiado e não será mais necessário na origem. Um novo modo que mantém os especialistas no mmap terá de tornar essa política explícita (por exemplo, não chamar `release` nesses tensores e controlar separadamente import/lifetime), em vez de apenas reaproveitar a rotina atual.
+
+### 6. Implicação para a ordem dos próximos experimentos
+
+A ordem de menor risco continua sendo:
+
+1. Testar a extensão External Memory Mapping isoladamente com uma região mmap pequena e alinhada.
+2. Se funcionar, testar crescimento da região e medir RSS/PSS, comportamento frio/quente e throughput; não assumir que o sucesso de um bloco pequeno prova viabilidade para dezenas de GB.
+3. Somente depois testar acesso de kernel a um especialista real, sem modificar o loader principal.
+4. Em paralelo, desenhar o staging limitado como fallback, incluindo slots, eventos e regras de reutilização.
+5. Validar separadamente decode fused, caminho de referência e prefill antes de chamar o modo de utilizável.
+
+O objetivo continua sendo executar Qwen4-35B-A3B UD-Q2_K_XL com o orçamento combinado de aproximadamente 11–11,5 GB de VRAM e 10 GB de RAM disponível. Nenhuma medição real de mmap import foi feita ainda.
