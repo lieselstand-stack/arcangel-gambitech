@@ -356,3 +356,44 @@ A opção A merece um teste mínimo antes de projetar mudanças grandes na B. Se
 - Intel oneAPI Level Zero Backend Specification 2026-0: https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2026-0/intel-oneapi-level-zero-backend-specification.html
 - Level Zero Driver API — `zeDriverGetExtensionProperties`: https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/api/apis/driver.html
 - Level Zero External Memory Mapping Extension: https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/EXT_ExternalMemMap.html
+
+
+## Atualização da investigação — semântica type/ktype e alinhamento de imports (2026-12-09)
+
+### 1. O código já separa tipo GGUF original de layout consumido pelo kernel
+
+Inspeção adicional de `src/qwen4.cpp`, `src/qwen4.h`, `src/gguf_file.cpp` e `src/quant.h`:
+
+- `Wt::type` representa o tipo original declarado no GGUF.
+- `Wt::ktype` representa o layout efetivamente lido pelos kernels. Pode ser igual ao tipo original ou um layout interno repacked.
+- No loader atual, após repack, `w.type` permanece igual a `t.type`, enquanto `w.ktype` recebe IDs internos como `IQ3_XXSR`, `IQ3_SR`, `IQ4_XSR`, `Q4_KE`, `Q5_KE` ou `Q6_KE`.
+- `Wt` também guarda `p`, `aux`, `aux2`, `row_bytes`, `arb` e `arb2`, que descrevem a disposição em planos usada pelos kernels.
+- O parser `type_info()` em `gguf_file.cpp` só conhece tipos GGUF padrão e calcula `n_bytes` a partir deles.
+- `shape()` em `quant.h` conhece alguns IDs internos para uso em kernels, mas isso não faz com que o parser GGUF os aceite.
+
+**Consequência para o writer custom:** não é obrigatório sobrescrever `Wt::type` para usar um layout interno. É possível preservar o tipo original no cabeçalho GGUF e armazenar metadados privados que informem ao loader que o payload foi repacked e qual `ktype`/layout deve ser usado. Porém, isso faz um leitor GGUF genérico interpretar bytes repacked como se fossem o formato original, produzindo dados incorretos sem necessariamente rejeitar o arquivo. Usar IDs privados explícitos faria leitores genéricos rejeitarem o tipo desconhecido, o que é mais seguro contra leitura silenciosamente errada, mas exige estender o parser `type_info()` e documentar a extensão.
+
+A decisão ainda não está tomada. A segurança contra leitores genéricos e a compatibilidade com ferramentas GGUF devem ser tratadas como requisito do formato.
+
+### 2. Alinhamento de página complica imports por especialista
+
+A extensão External Memory Mapping exige que o endereço inicial e o tamanho importados sejam alinhados à página do sistema.
+
+- Os offsets dos tensores GGUF são alinhados pelo valor `general.alignment` (normalmente 32 bytes), não necessariamente a 4096 bytes.
+- O início de cada especialista também pode cair dentro de uma página compartilhada com dados adjacentes.
+- Arredondar cada especialista individualmente para limites de página pode fazer regiões adjacentes se sobreporem.
+- A especificação proíbe intervalos de importação sobrepostos; além disso, liberar uma importação que compartilha páginas de outra pode invalidar o mapeamento de dispositivo da região sobreposta.
+- Logo, uma implementação de importação por especialista precisa de um alocador/gerenciador de intervalos por página, ou precisa importar janelas maiores não sobrepostas. Não basta arredondar cada ponteiro independentemente.
+
+Essa questão não invalida a extensão, mas pode reduzir a simplicidade de imports pequenos e frequentes. O protótipo inicial deve testar uma única região alinhada e independente; a estratégia de granularidade só deve ser desenhada após o resultado.
+
+### 3. Novo item de validação do formato custom
+
+Antes de converter o modelo inteiro, fazer um GGUF sintético com:
+- poucos tensores pequenos;
+- tipo original e metadado de layout custom;
+- teste de leitura pelo parser ArcAngel;
+- verificação de tamanho/offset e checksum dos bytes;
+- teste negativo garantindo que uma versão incompatível do loader rejeite o formato, em vez de interpretá-lo silenciosamente como o layout original.
+
+O formato precisa carregar versão de layout explícita. Um payload repacked nunca deve depender apenas de uma convenção implícita compartilhada entre conversor e runtime.
