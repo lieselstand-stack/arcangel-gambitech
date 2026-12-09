@@ -397,3 +397,46 @@ Antes de converter o modelo inteiro, fazer um GGUF sintético com:
 - teste negativo garantindo que uma versão incompatível do loader rejeite o formato, em vez de interpretá-lo silenciosamente como o layout original.
 
 O formato precisa carregar versão de layout explícita. Um payload repacked nunca deve depender apenas de uma convenção implícita compartilhada entre conversor e runtime.
+
+
+## Atualização da investigação — contrato de shards e inicialização do cache (2026-12-09)
+
+### 1. O loader impõe atualmente um contrato rígido de dois shards
+
+Inspeção de `Model::Model` em `src/qwen4.cpp`:
+
+- O argumento `path` precisa conter exatamente o padrão `-00001-of-00002.gguf`; caso contrário, o loader lança erro.
+- O segundo shard é derivado substituindo esse trecho por `-00002-of-00002.gguf`.
+- O primeiro shard precisa declarar `general.architecture = qwen4exp` e contém os metadados de arquitetura usados para dimensionar o modelo.
+- O segundo shard é aberto como `f1_` e precisa conter `per_layer_token_embd.weight`; o ponteiro PLE aponta diretamente para o mmap desse segundo arquivo.
+- Ambos os `GgufFile` são membros `unique_ptr` de `Model`, então os mapeamentos permanecem vivos até a destruição do Model.
+- Não há, no caminho inspecionado, descoberta genérica de shards por metadata; o segundo nome é construído por substituição literal.
+
+**Consequência:** qualquer formato customizado deve decidir explicitamente se:
+1. preserva os dois nomes e o segundo shard PLE original; ou
+2. altera o contrato do loader para localizar um novo arquivo principal customizado mantendo o shard PLE intacto.
+
+A primeira alternativa tende a reduzir o escopo inicial e evita reempacotar a PLE. Um arquivo principal customizado com nome novo exigirá adaptar a validação/derivação do nome do segundo shard.
+
+### 2. O cache é preenchido imediatamente na criação do Engine
+
+- O Engine calcula tamanhos por especialista usando `row_bytes` dos tensores gate/up/down.
+- Cria o cache GPU por camada.
+- Em seguida, chama `load_slot(il, sl, sl)` para preencher cada slot inicial com o especialista de mesmo índice.
+- `load_slot` faz três cópias assíncronas explícitas da origem host para o slot device: gate, up e down.
+- Só depois o Engine espera a fila e termina a inicialização.
+- A tabela `hptr_dev_` é construída com ponteiros base por especialista para os três tensores, e enviada para memória device.
+
+**Consequência:** um modo mmap-importado precisa também considerar o preenchimento inicial do cache. Não basta alterar os ponteiros usados no cache miss durante decode: `load_slot`, `refresh_cache`, staging de prefill e os testes de cópia também consomem `L.*_exps.p`.
+
+### 3. Implicação para `GgufFile::release`
+
+O loader atual chama `release()` depois de copiar cada tensor para a alocação pinned/device. Isso é coerente com a arquitetura de cópia atual.
+
+Se os especialistas permanecerem como origem mmap importada para o dispositivo:
+- não se pode aplicar `MADV_DONTNEED`/ `POSIX_FADV_DONTNEED` indiscriminadamente às páginas que ainda serão lidas pelos kernels;
+- a importação precisa ser liberada com `zeMemFree` antes do `munmap` original;
+- o lifetime do mmap/import precisa abranger todos os usos assíncronos por `q_`, `cq_`, `cq2_` e filas de cópia;
+- o loader não pode continuar a tratar o tensor como se já tivesse sido copiado e estivesse seguro para descarte.
+
+Essa é uma alteração de ownership/lifetime, não apenas uma troca de ponteiro.
