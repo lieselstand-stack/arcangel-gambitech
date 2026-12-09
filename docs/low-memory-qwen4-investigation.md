@@ -170,3 +170,92 @@ Arquivo inspecionado: `src/qwen4.h` e o final do construtor de `Model` em `src/q
 4. Caso registro direto não seja suportado ou não seja vantajoso, desenhar staging pinned limitado com sincronização e sobreposição explícitas.
 5. Só depois decidir entre metadados de layout customizado e IDs privados no GGUF; construir um teste pequeno de round-trip e validação de bytes antes de converter o modelo inteiro.
 6. Manter CPU MoE fora do escopo inicial, salvo se houver motivo concreto para implementar suporte Q2.
+
+
+## Atualização da investigação — caminhos de rota e importação de memória Level Zero (2026-12-09)
+
+Esta atualização combina inspeção do código da branch `main` com consulta à especificação oficial Level Zero e à documentação Intel oneAPI. As afirmações de código abaixo foram verificadas no repositório; as de API estão identificadas como documentação externa. Nenhuma alteração de código-fonte foi feita.
+
+### 1. Existem dois caminhos diferentes de rota fora do cache
+
+No caminho batched/não-fused (`route_small` / `moe_b`):
+
+- Sem `Q4_HOST_ROUTE`, os kernels recebem diretamente os ponteiros da cache GPU ou da memória host pinned.
+- O comentário do código registra cerca de 11 GB/s para zero-copy nos layouts repacked.
+- Com `Q4_HOST_ROUTE`, a CPU recebe os IDs dos especialistas, resolve os ponteiros e tenta copiar os especialistas selecionados para `stage_` na GPU.
+- `Q4_STAGE` controla o número de especialistas no staging (padrão 24 no Engine).
+- Quando o staging está cheio, o código ainda pode recorrer a ponteiros da origem pinned; `Q4_ZC` também força misses a usar leitura direta sem staging.
+- O comentário do código afirma que, nesse caminho, leitura direta de host pelos kernels é aproximadamente 10x mais lenta que copiar via DMA e executar na VRAM.
+
+**Importante:** `Q4_HOST_ROUTE` é uma alternativa do caminho batched/não-fused; não deve ser confundida com o caminho fused de decode. No caminho fused, `fused_moe` constrói `DCache` e usa `hptr_dev_`, `k_ftopk2`/seleção de especialistas e os kernels fused de gate-up/down. Portanto, não basta ativar `Q4_HOST_ROUTE` para converter o decode fused em staging.
+
+### 2. O staging atual não reduz o conjunto de pesos host
+
+- O buffer `stage_` é uma alocação `sycl::malloc_device` limitada e guarda especialistas copiados para VRAM.
+- Porém, a origem dessas cópias é `L.gate_exps.p`, `L.up_exps.p`, `L.down_exps.p`, que são os buffers host pinned criados no loader.
+- Assim, o staging resolve o acesso eficiente ao especialista selecionado, mas não resolve o consumo de RAM causado pela alocação integral de todos os especialistas.
+- O loader cria cada tensor especialista inteiro com `sycl::malloc_host`, e o Engine constrói ponteiros por especialista dentro desses buffers.
+
+### 3. O caminho fused possui sobreposição de cópia e cálculo
+
+- `k_ftopk2`/ `topk_body` seleciona especialistas e aponta para cache ou host.
+- `k_fgu5` pode copiar gate/up para o slot admitido enquanto executa o cálculo de gate/up.
+- O kernel também agenda cópias de down para especialistas recém-admitidos.
+- `k_fill` realiza cópias de especialistas do host pinned para slots de cache.
+- A arquitetura atual combina zero-copy de misses e cache de especialistas quentes; o modo CPU, quando disponível, é uma terceira estratégia e não é suportado para os formatos Q2 atuais.
+- Uma alteração de backing store precisa manter a semântica e o lifetime das fontes até que todos os kernels/cópias tenham terminado. O staging não pode ser reutilizado enquanto um comando assíncrono ainda lê seus bytes.
+
+### 4. Nova pista técnica: Level Zero External Memory Mapping
+
+Documentação oficial consultada: Level Zero Specification 1.22.20, extensão External Memory Mapping, introduzida no Level Zero 1.14:
+https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/EXT_ExternalMemMap.html
+
+A extensão descreve um mecanismo promissor:
+
+- `ze_external_memmap_sysmem_ext_desc_t` pode ser passado no `pNext` de `ze_host_mem_alloc_desc_t` para mapear memória de sistema existente como uma alocação host acessível ao dispositivo, usando `zeMemAllocHost`.
+- O ponteiro e o tamanho precisam estar alinhados à página do sistema operacional.
+- Em caso de sucesso, o ponteiro retornado é idêntico ao ponteiro original; o endereço virtual é preservado.
+- Para memória read-only, a documentação exige `ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY`.
+- A memória original precisa permanecer válida durante toda a vida da importação.
+- Intervalos mapeados não podem se sobrepor; `zeMemFree` remove o mapeamento nas tabelas de página do dispositivo, mas não libera a memória original.
+- **Limitação crítica:** a especificação diz que heap/stack/armazenamento estático são suportados; memória obtida por outros meios é dependente de plataforma e driver, sem garantia. Portanto, não está garantido que um `mmap` de arquivo seja importável no driver Intel usado pelo usuário.
+
+Isso oferece uma possível ponte entre mmap e acesso de kernel direto, mas ainda não prova que o arquivo mapeado do GGUF pode ser importado na Arc B580. O caminho precisa ser testado com o driver/runtime reais.
+
+### 5. Distinção entre importação para kernel e preparação para cópia
+
+A documentação Intel oneAPI sobre otimização de transferências descreve `sycl::prepare_for_device_copy` e `sycl::release_from_device_copy` para preparar/liberar memória de sistema usada por APIs de cópia.
+
+Isso pode ser útil para transferir páginas do mmap para um buffer device/pinned, mas **não é evidência de que o ponteiro preparado possa ser dereferenciado diretamente por kernels**. O objetivo do projeto exige distinguir:
+- importação/registro para acesso remoto por kernels; e
+- preparação de uma origem host para operações explícitas de cópia.
+
+Não tratar essas APIs como equivalentes.
+
+### 6. Próximo experimento mínimo (ainda não executado)
+
+Antes de alterar o loader Qwen4 ou o formato GGUF, criar um teste isolado de memória que:
+1. Crie um arquivo temporário com dados determinísticos.
+2. Faça `mmap(PROT_READ)` de uma região alinhada a páginas.
+3. Tente importá-la via `zeMemAllocHost` + `ze_external_memmap_sysmem_ext_desc_t` + flag read-only.
+4. Consulte `zeMemGetAllocProperties` e confirme `ZE_MEMORY_TYPE_HOST_IMPORTED`.
+5. Execute um kernel SYCL que leia amostras e reduza/checksum os dados.
+6. Compare o checksum com a CPU.
+7. Desfaça a importação com `zeMemFree` antes de `munmap`.
+8. Registre erros, alinhamento, memória residente/pinned e throughput de leitura GPU.
+
+O teste deve falhar de forma limpa quando a extensão não estiver disponível ou o driver rejeitar o mmap. Não deve tocar no loader principal nem nos arquivos do modelo.
+
+Se a importação funcionar, o próximo passo é medir se a leitura remota por kernel mantém desempenho suficiente e se o driver fixa/reserva fisicamente toda a região importada ou apenas estabelece mapeamentos. A especificação garante o mapeamento, mas não garante a política de residência/consumo de RAM que o projeto precisa.
+
+### 7. Fontes externas consultadas
+
+- Level Zero Specification 1.22.20 — External Memory Mapping Extension: https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/EXT_ExternalMemMap.html
+- Intel oneAPI GPU Optimization Guide 2025-0 — Optimizing Data Transfers: https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-0/optimizing-data-transfers.html
+- Intel oneAPI GPU Optimization Guide 2025-2 — Unified Shared Memory Allocations: https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/unified-shared-memory-allocations.html
+
+### 8. Avaliação atual da hipótese
+
+A extensão Level Zero External Memory Mapping é a primeira pista concreta que pode permitir manter os especialistas em mmap e ainda apresentar ao dispositivo endereços importados. Ela é potencialmente mais conservadora que reescrever imediatamente os kernels para ler de buffers de staging.
+
+Entretanto, o ponto decisivo permanece experimental: a documentação não garante importação de memória mmap em qualquer driver. Mesmo que a importação funcione, ainda é preciso medir o custo de page faults, residência de páginas, pinned memory real e desempenho de leituras aleatórias/coalescidas. Não considerar a hipótese validada até passar pelo teste mínimo na Arc B580.
