@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B: investigação de execução com memória limitada
 
-Status: investigação, sem alterações no código-fonte.
+Status: investigação; sem alterações no core/loader/kernels do ArcAngel. Um probe independente foi adicionado em tests/level-zero-external-mmap/.
 Branch: `investigation/low-memory-qwen4`
 Objetivo: executar o UD-Q2_K_XL na Intel Arc B580 (12 GB), com orçamento aproximado de 11–11,5 GB de VRAM e 10 GB de RAM disponível para o processo/sistema, preservando desempenho útil.
 
