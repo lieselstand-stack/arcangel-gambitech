@@ -665,3 +665,77 @@ Antes de qualquer integração no loader:
 7. Só então avaliar uma região real de especialista.
 
 **Conclusão provisória:** o caminho Level Zero External Memory Mapping + Xe MAP_USERPTR é tecnicamente coerente com o objetivo, mas a propriedade de baixa RAM depende criticamente do fault mode e do comportamento real do kernel/runtime. Não se deve assumir que mmap import sozinho fornece cache sob demanda.
+
+
+## Atualização da investigação — pin inicial de userptr também percorre a VMA inteira (2026-12-09)
+
+Esta atualização corrige/refina a hipótese anterior de que habilitar fault mode no Xe poderia, por si só, tornar um único import grande de mmap automaticamente sob demanda. A inspeção do caminho de criação da VMA no kernel mostra uma etapa anterior ao primeiro page fault. Nenhum código-fonte do ArcAngel foi alterado.
+
+### 1. Descoberta decisiva no caminho de criação da VMA
+
+Arquivo oficial do kernel Linux Xe:
+https://code.googlesource.com/linux/torvalds/linux/+/586b5dfb51b962c1b6c06495715e4c4f76a7fc5a/drivers/gpu/drm/xe/xe_vm.c
+
+Em `xe_vm.c`:
+
+- `xe_vma_create()` cria a VMA.
+- Logo após a criação, o caminho de bind verifica `xe_vma_is_userptr(vma)`.
+- Para userptr, chama `xe_vma_userptr_pin_pages()` imediatamente.
+- Essa chamada não está condicionada a `!xe_vm_in_fault_mode(vm)` no trecho de criação.
+- `xe_vma_userptr_pin_pages()` calcula `num_pages` usando o tamanho completo da VMA e percorre o intervalo com `get_user_pages_fast()`, depois monta SG e chama `dma_map_sgtable()`.
+
+Portanto, **o primeiro registro/import de uma VMA userptr grande já pode tocar e mapear o intervalo inteiro antes de qualquer page fault de GPU**. Fault mode não deve ser tratado como prova de que a criação de um único import de 12,8 GB será lazy ou manterá apenas páginas dos especialistas acessados.
+
+### 2. O que o page-fault handler realmente faz
+
+Arquivo:
+https://code.googlesource.com/linux/torvalds/linux/+/586b5dfb51b962c1b6c06495715e4c4f76a7fc5a/drivers/gpu/drm/xe/xe_gt_pagefault.c
+
+- O handler localiza a VMA correspondente ao endereço que faultou.
+- Se o userptr não foi invalidado desde o último pin, não chama novamente `xe_vma_userptr_pin_pages()`.
+- Se houve invalidação/necessidade de repin, chama a função de pin, que trabalha sobre o tamanho completo daquela VMA.
+- Depois realiza o bind/rebind da VMA para o GT que faultou.
+
+Isso confirma que fault mode participa da resolução de mapeamentos GPU, mas não elimina o pin/registro inicial de todo o intervalo userptr. Também não se deve confundir a resolução de um page fault GPU com garantia de residência de RAM sob demanda para um arquivo mmap grande.
+
+### 3. Precisão sobre “pinning”
+
+A função obtém páginas com `get_user_pages_fast()`, cria a tabela scatter-gather e faz o mapeamento DMA; depois libera as referências temporárias obtidas em `pages[]`. Portanto, evitar a expressão simplista “pin permanente de toda a VMA”. A conclusão segura é: **o caminho inicial percorre o intervalo inteiro, obtém suas páginas e cria o mapeamento DMA para o intervalo completo**. O efeito exato sobre reclaim, RSS/PSS e pressão de RAM deve ser medido no sistema real.
+
+### 4. Consequência para a arquitetura ArcAngel
+
+A hipótese de importar o shard inteiro em uma única VMA perdeu força como solução low-RAM. Mesmo com fault mode, o primeiro import pode percorrer o intervalo completo.
+
+Uma alternativa mais plausível a investigar é **importação em janelas menores e não sobrepostas**, por exemplo:
+- mapear/importar somente uma janela que contenha os especialistas necessários;
+- copiar os especialistas selecionados para o cache GPU existente;
+- manter o import vivo até a conclusão das cópias/kernels que usam aquela janela;
+- liberar o import com `zeMemFree` antes de liberar/alterar o mmap original;
+- limitar o número e o tamanho das janelas ativas.
+
+Isso pode limitar o intervalo percorrido por `get_user_pages_fast()` a cada import, mas ainda é apenas uma hipótese de arquitetura. O custo de criar/destruir imports, a granularidade, a reutilização de janelas, o número de VMAs e a sincronização com filas SYCL precisam ser medidos.
+
+### 5. Restrição de alinhamento e layout
+
+A especificação Level Zero exige ponteiro e tamanho alinhados à página do sistema operacional e proíbe intervalos importados sobrepostos:
+https://oneapi-src.github.io/level-zero-spec/level-zero/1.22.20/core/EXT_ExternalMemMap.html
+
+Como offsets de tensores GGUF normalmente seguem alinhamento menor (por exemplo, 32 bytes), uma janela de import não pode ser simplesmente o intervalo byte-a-byte de cada especialista. Será necessário:
+- arredondar o início/fim para páginas;
+- garantir que imports ativos não se sobreponham no espaço virtual;
+- tratar especialistas adjacentes que compartilhem uma página;
+- considerar janelas que agrupem vários especialistas;
+- ou, em um formato customizado futuro, alinhar/pad os grupos de dados para facilitar imports independentes.
+
+Não escolher ainda o layout customizado. Primeiro medir o custo e a viabilidade de uma janela pequena real.
+
+### 6. Próxima sequência de validação
+
+1. Confirmar que o driver carregado anuncia `ZE_extension_external_memmap_sysmem` (a enumeração ainda não foi executada).
+2. Fazer import de um mmap read-only pequeno, alinhado à página, e validar leitura por kernel.
+3. Repetir com janelas progressivamente maiores, medindo RSS/PSS, faults, MemAvailable e latência.
+4. Comparar uma importação única maior com várias janelas pequenas, liberando cada janela corretamente.
+5. Só então testar um bloco de dados equivalente a um especialista Q2 real.
+6. Se a importação por janelas funcionar, desenhar integração opt-in com cache GPU; se não, manter staging pinned limitado como fallback.
+
+**Conclusão revisada:** o fault mode continua relevante para o comportamento do VM, mas não resolve sozinho o problema de uma VMA userptr gigante. A estratégia a testar primeiro passa a ser importação granular em janelas page-aligned, não importação do shard inteiro.
