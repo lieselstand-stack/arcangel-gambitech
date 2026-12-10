@@ -739,3 +739,88 @@ Não escolher ainda o layout customizado. Primeiro medir o custo e a viabilidade
 6. Se a importação por janelas funcionar, desenhar integração opt-in com cache GPU; se não, manter staging pinned limitado como fallback.
 
 **Conclusão revisada:** o fault mode continua relevante para o comportamento do VM, mas não resolve sozinho o problema de uma VMA userptr gigante. A estratégia a testar primeiro passa a ser importação granular em janelas page-aligned, não importação do shard inteiro.
+
+
+## Atualização da investigação — custo estrutural e ciclo de vida das janelas importadas (2026-12-09)
+
+Inspeção do código-fonte do Intel Compute Runtime, incluindo Context::allocHostMem, SVMAllocsManager, DrmMemoryManager e IoctlHelperXe. A pesquisa usa o código-fonte público do runtime Intel; a versão efetivamente instalada no sistema do usuário ainda precisa ser correlacionada ao mesmo código/commit. Nenhum código do ArcAngel foi alterado.
+
+### 1. Cada importação cria uma alocação USM/GraphicsAllocation e um registro userptr
+
+Fluxo verificado:
+1. Context::allocHostMem() reconhece isExternalMemmapSystem.
+2. Verifica MemoryManager::isHostMemoryMappable(pointer, size, writable).
+3. Define o ponteiro externo como hostptr e marca isExternalMemmapAllocation.
+4. Chama SVMAllocsManager::createUnifiedMemoryAllocation().
+5. O caminho de alocação host externo cria uma GraphicsAllocation sobre o ponteiro fornecido, com allocateMemory=false para não criar uma cópia própria do backing store.
+6. No Linux DRM, DrmMemoryManager::allocateUSMHostGraphicsMemory() chama allocUserptr(), que registra o endereço e tamanho por meio do helper DRM/Xe.
+7. No caminho Xe, o bind correspondente usa DRM_XE_VM_BIND_OP_MAP_USERPTR com o endereço userptr.
+
+Fontes: level_zero/core/source/context/context.cpp; shared/source/memory_manager/unified_memory_manager.cpp; shared/source/os_interface/linux/drm_memory_manager.cpp; shared/source/os_interface/linux/xe/ioctl_helper_xe.cpp.
+
+Conclusão: a criação de cada janela não é apenas guardar um ponteiro em uma tabela. Ela cria objetos/alocações no runtime, registra um userptr e, quando vinculada à VM, estabelece um mapeamento Xe. Não foi encontrada evidência de que o runtime mantenha automaticamente um cache de imports externos para reutilização transparente entre chamadas zeMemAllocHost/zeMemFree.
+
+### 2. O runtime possui um mecanismo interno de fragmentos, mas é experimental/debug
+
+O código contém a flag EnableUsmHostPtrFragments:
+- Default documentado no próprio código: -1 (disabled).
+- Quando habilitada, permite respaldar alocações USM host com fragmentos de páginas compartilhados entre alocações.
+- O comentário da flag diz explicitamente que imports desalinhados sobrepostos são rejeitados.
+- Para External Memory Mapping desalinhado, Context::allocHostMem() só aceita esse caminho quando a flag está habilitada; nesse caso, imports read-only são rejeitados, alignment precisa ser zero e o tamanho solicitado precisa coincidir com o tamanho do descritor.
+- O caminho de DrmMemoryManager mantém um registro de intervalos de imports apoiados por fragmentos e rejeita sobreposição desses intervalos.
+- O código de liberação remove o registro de intervalo e limpa os fragmentos associados.
+
+Fontes: shared/source/debug_settings/debug_variables_base.inl; level_zero/core/source/context/context.cpp; shared/source/os_interface/linux/drm_memory_manager.cpp; shared/source/memory_manager/memory_manager.cpp.
+
+Implicação: não devemos depender dessa flag experimental para a primeira arquitetura. O caminho mais conservador é fornecer imports alinhados e não sobrepostos, sem ativar debug flags globais do runtime. O mecanismo de fragmentos é uma pista útil para entender o gerenciamento de páginas, não uma API estável de cache de janelas.
+
+### 3. Granularidade de import e alinhamento
+
+- A API External Memory Mapping exige endereço e tamanho alinhados ao page size do sistema.
+- O SVMAllocsManager trata ponteiros externos usando MemoryConstants::pageSize; sem o modo de fragmentos, arredonda o tamanho da alocação para esse alinhamento.
+- O DrmMemoryManager calcula o tamanho do userptr considerando getUserptrAlignment() e o offset do ponteiro. O teste unitário do runtime confirma que o alinhamento padrão retornado é MemoryConstants::allocationAlignment.
+- Assim, não devemos assumir que qualquer janela de exatamente um tensor/especialista será uma unidade de mapeamento ideal. A janela precisa respeitar alinhamento de página e também ser testada contra as exigências de userptr/BO do runtime.
+
+A política inicial deve usar janelas page-aligned e não sobrepostas, com tamanho fixo ou múltiplo do alinhamento efetivo confirmado no sistema. O tamanho final não deve ser escolhido por suposição: medir primeiro getpagesize() no Linux e validar o comportamento de import com tamanhos progressivos.
+
+### 4. Custo de criação/liberação: o que está confirmado e o que não está
+
+Confirmado no código:
+- Cada import passa pelo caminho de criação de USM e GraphicsAllocation.
+- Cada import Linux/Xe cria/gerencia userptr/BO e mapeamento de VM.
+- zeMemFree chega ao mecanismo de liberação do SVM allocation; o runtime remove a alocação, libera os objetos GraphicsAllocation e limpa os recursos/fragmentos associados.
+- A especificação exige que a aplicação não libere a memória original antes de zeMemFree.
+- A especificação exige que o dispositivo não esteja mais referenciando a memória quando zeMemFree é chamado. A aplicação deve sincronizar as filas/kernels antes de liberar a janela.
+
+Não confirmado:
+- Latência real de zeMemAllocHost e zeMemFree na versão instalada.
+- Se o custo domina o decode quando feito por token, por camada ou por lote.
+- Se há otimizações internas do driver que amortizam alguma parte do bind/unbind.
+- RSS/PSS e memória efetivamente residente durante imports pequenos e repetidos.
+
+Não estimar números de overhead sem benchmark local.
+
+### 5. Arquitetura refinada: janela persistente/reutilizável, não import por token
+
+A investigação agora favorece um pool limitado de janelas importadas:
+1. O backing mmap do arquivo customizado permanece aberto durante a vida do modelo.
+2. Uma janela importada tem endereço/tamanho fixos, alinhados e não sobrepostos.
+3. O pool mantém um número pequeno de janelas importadas ativas, em vez de criar um import a cada cache miss/token.
+4. Uma janela só pode ser liberada/reutilizada depois que todas as filas/eventos que usam seu endereço tiverem concluído.
+5. Os especialistas necessários são copiados para o cache GPU existente; a janela pode então ser reciclada quando não houver comandos pendentes.
+6. A política de substituição deve considerar o padrão de acesso MoE e o custo de reacessar páginas frias, não apenas LRU puro.
+7. A aplicação mantém a propriedade do mmap e só faz munmap depois de liberar todas as importações correspondentes.
+
+Esse pool pode funcionar como cache de mapeamentos de host, distinto do cache de especialistas GPU. A capacidade e a política ainda precisam ser determinadas por medição.
+
+### 6. Nova ordem mínima de experimento
+
+1. Confirmar a extensão e testar uma importação page-aligned pequena no sistema do usuário.
+2. Medir separadamente tempo de zeMemAllocHost e zeMemFree, com sincronização explícita.
+3. Repetir centenas/milhares de ciclos com a mesma região e com regiões diferentes; observar crescimento de RSS/PSS, handles/recursos e estabilidade.
+4. Testar janelas de tamanhos crescentes e alinhamentos diferentes, sem sobreposição.
+5. Manter uma janela importada viva e reutilizá-la para várias cópias/kernel launches, medindo o custo amortizado.
+6. Testar duas ou mais janelas simultâneas, depois liberação/reutilização após conclusão dos eventos.
+7. Só então testar um bloco de especialista real do GGUF customizado.
+
+Conclusão provisória: a importação granular parece tecnicamente implementável, mas o modelo de desempenho correto não é importar/liberar a cada especialista/token. É um pool pequeno de janelas persistentes e reutilizáveis, sincronizadas com o trabalho assíncrono. O custo de import/free precisa ser medido localmente antes de definir a granularidade ou o tamanho do pool.
