@@ -170,6 +170,11 @@ struct Runtime {
     std::vector<void *> imports;
 
     void cleanup() {
+        // The caller synchronizes successful work explicitly. On an error path,
+        // try to drain the queue before releasing memory referenced by commands.
+        if (queue) {
+            zeCommandQueueSynchronize(queue, UINT64_MAX);
+        }
         if (commandList) {
             zeCommandListDestroy(commandList);
             commandList = nullptr;
