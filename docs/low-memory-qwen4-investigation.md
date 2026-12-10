@@ -824,3 +824,42 @@ Esse pool pode funcionar como cache de mapeamentos de host, distinto do cache de
 7. Só então testar um bloco de especialista real do GGUF customizado.
 
 Conclusão provisória: a importação granular parece tecnicamente implementável, mas o modelo de desempenho correto não é importar/liberar a cada especialista/token. É um pool pequeno de janelas persistentes e reutilizáveis, sincronizadas com o trabalho assíncrono. O custo de import/free precisa ser medido localmente antes de definir a granularidade ou o tamanho do pool.
+
+
+## Atualização — probe independente criado e cache USM não reutiliza External Memmap (2026-12-09)
+
+### 1. Descoberta sobre o cache de alocações do runtime
+
+O Intel Compute Runtime possui infraestrutura experimental para cache/reuso de alocações USM host, mas o código de `SVMAllocsManager::SvmAllocationCache` exclui explicitamente alocações marcadas como `isExternalMemmapAllocation`. Existe teste unitário com nome `givenAllocationsWhenInsertingAllocationThenDoNotInsertImportedInternalNorExternalMemmap`, que confirma `insert()` retornando false para External Memory Mapping.
+
+Fonte: `shared/test/unit_test/memory_manager/unified_memory_manager_cache_tests.cpp`, no repositório intel/compute-runtime.
+
+**Consequência:** não contar com o cache interno de host USM para amortizar `zeMemAllocHost`/`zeMemFree` de imports externos. O ArcAngel precisará manter um pool próprio de janelas importadas se o custo local de criação/liberação for significativo.
+
+### 2. Probe independente adicionado ao fork
+
+Criada a pasta `tests/level-zero-external-mmap/` na branch `investigation/low-memory-qwen4`, com:
+- `main.cpp`: diagnóstico Level Zero, enumeração da extensão, arquivo temporário mmap, importação de duas janelas page-aligned não sobrepostas, verificação de identidade do ponteiro, cópia host-imported -> device -> host e verificação byte a byte, ciclos import/free, reutilização persistente e amostras de RSS/PSS/VmPin/page faults.
+- `CMakeLists.txt`: build independente, linkando somente `ze_loader`.
+- `README.md`: dependências, instruções e limitações do teste.
+
+O programa é limitado por padrão a duas janelas de 4 MiB, 20 ciclos de import/free e 20 ciclos de reutilização. Limites máximos da CLI: 256 MiB por janela, 4 janelas, 1000 ciclos import/free e 10000 ciclos de reutilização. Usa arquivo temporário em `/tmp`, não usa `mlock`, não altera parâmetros do kernel/driver e não toca nos GGUFs do modelo.
+
+### 3. Limites deliberados da primeira versão
+
+- Valida importação e acesso pelo caminho de cópia GPU (command queue/copy), não ainda leitura por kernel SYCL.
+- Inicializa os bytes do arquivo antes da importação; portanto não é benchmark de demand paging nem prova de RAM residente limitada.
+- A extensão só será testada se o driver a anunciar por `zeDriverGetExtensionProperties`.
+- Requer headers Level Zero com o descriptor External Memory Mapping (API 1.14+), CMake 3.20+ e compilador C++17. O ambiente do usuário tem runtime e compiler oneAPI funcionando, mas os headers não foram encontrados nos caminhos consultados; verificar o pacote de desenvolvimento antes de instalar.
+
+### 4. Próxima sequência no sistema do usuário
+
+1. Consultar `apt-cache policy libze-dev` e `apt-cache show libze-dev`; não instalar/atualizar o runtime Intel como parte desse passo.
+2. Se o pacote candidato fornecer headers compatíveis com API 1.14+, instalar apenas o pacote de desenvolvimento.
+3. Compilar o probe em `/tmp/l0-extmap-build`.
+4. Executar defaults e guardar saída completa.
+5. Se extensão ausente ou import rejeitado, parar e investigar versão/driver antes de alterar código.
+6. Se passar, repetir com janelas 16/64 MiB e medir RSS/PSS/VmPin e latência.
+7. Criar uma segunda fase de teste para leitura efetiva por kernel SYCL e teste de comportamento de páginas frias/demand paging.
+
+**Status:** probe adicionado ao fork, mas ainda não compilado nem executado. Nenhuma alteração foi feita no loader, nos kernels ou no build principal do ArcAngel.
