@@ -19,6 +19,9 @@ const TypeInfo * type_info(uint32_t type) {
         {23, {"IQ4_XS", 256, 136}}, {39, {"MXFP4", 32, 17}},  {40, {"NVFP4", 64, 36}},
         {20, {"IQ4_NL", 32, 18}},   {21, {"IQ3_S", 256, 110}},
         {42, {"Q2_0", 64, 18}},
+        // ArcAngel-LowRam: private ids of pre-repacked expert payloads.
+        {2018, {"IQ3_XXSR", 256, 98}}, {2021, {"IQ3_SR", 256, 110}}, {2023, {"IQ4_XSR", 256, 136}},
+        {2032, {"Q4_KE", 256, 144}}, {2033, {"Q5_KE", 256, 176}}, {2034, {"Q6_KE", 256, 210}},
     };
     auto it = table.find(type);
     return it == table.end() ? nullptr : &it->second;

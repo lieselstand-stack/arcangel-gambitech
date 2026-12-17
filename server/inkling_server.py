@@ -10,15 +10,19 @@ request that extends it only processes the new tokens. When a request diverges f
 at the end of the last prompt and continues from there.
 """
 import argparse
+import atexit
 import subprocess
 import ctypes
 import hashlib
 import json
 import os
+import pickle
 import re
 import select
+import signal
 import socket
 import struct
+import zlib
 import tempfile
 import sys
 import threading
@@ -117,6 +121,8 @@ class Engine:
         self.has_mtp = False
         if self.arch == 1:
             L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
+            if hasattr(L, "ink_mtp_draft_conf"):
+                L.ink_mtp_draft_conf.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p, f32p]
             self.has_mtp = True
             self.gpu_sample = False
             self.STASH_MIN = 1 << 30
@@ -222,6 +228,12 @@ class Engine:
         """Qwen4: k greedy draft tokens from the MTP block after last_tok (the next check's first token) at pos."""
         n = self.check(self.lib.ink_mtp_draft(self.h, last_tok, pos, k, self._mtp_out))
         return [int(self._mtp_out[i]) for i in range(n)]
+
+    def mtp_draft_conf(self, last_tok, pos, k):
+        """Qwen4 MTP draft plus the top1-top2 logit margin of its first token (confidence proxy)."""
+        margin = ctypes.c_float(0.0)
+        n = self.check(self.lib.ink_mtp_draft_conf(self.h, last_tok, pos, k, self._mtp_out, ctypes.byref(margin)))
+        return [int(self._mtp_out[i]) for i in range(n)], float(margin.value)
 
     def drafter_inject(self, n, pos0):
         """Give the draft model (DSpark or DFlash2) the target's hidden states of the n tokens just committed at pos0."""
@@ -597,6 +609,354 @@ class PromptLookupDrafter:
         return []
 
 
+def model_fingerprint(path):
+    """Token-space id for the cache: size + mtime of the model file (no 9 GB read at start-up)."""
+    try:
+        st = os.stat(path)
+        return f"{os.path.basename(path)}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return str(path)
+
+
+def ngram_cache_path(path, model_fp):
+    """Resolve the cache file for one model.
+
+    A directory holds one file per model (named after the model file plus a digest of its
+    fingerprint), so loading another model keeps its own entries instead of overwriting the
+    previous model's file. A directory is detected when the path exists as one, ends with a
+    separator, or has no suffix (so a not-yet-created `Ngram-ext` still means "directory").
+    A plain file path keeps the single-file behaviour; the snapshot still records the model and
+    starts empty when the fingerprint does not match.
+    """
+    p = Path(path)
+    is_dir = str(path).endswith(("/", os.sep)) or p.is_dir() or (not p.exists() and not p.suffix)
+    if not is_dir:
+        return p
+    base = os.path.basename(str(model_fp).split(":", 1)[0]) or "model"
+    if base.lower().endswith(".gguf"):
+        base = base[:-5]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-._") or "model"
+    digest = hashlib.blake2b(str(model_fp).encode(), digest_size=4).hexdigest()
+    return p / f"{slug}-{digest}.bin"
+
+
+class ExternalNGramCache:
+    """n-gram -> continuation store persisted across requests (the external counterpart of
+    PromptLookupDrafter, in the spirit of llama.cpp's ngram-map-k cache).
+
+    Keys are the same token n-grams the in-context drafter uses, packed as int32; values are up to
+    max_cont continuation tokens. Entries carry kept/tries counters so an entry that stops paying
+    (stale code, another domain) stops being proposed. Every proposal is still verified by the target,
+    so a bad entry can only cost speed, never change the output. The file is tied to the model's
+    fingerprint (token ids are model-specific) and written atomically.
+
+    Persistence: after the first snapshot, changes go to an append-only journal
+    (<path>.journal): each record carries a sequence number, the entry hash, the key/continuation
+    bytes and a CRC32, and the file is fsynced. Loading replays the journal over the snapshot and
+    stops at the first short read or CRC mismatch, so a crash mid-append leaves every previous record
+    usable. Compaction writes a new snapshot (tmp + fsync + rename) and only then resets the journal;
+    records already covered by the snapshot (seq <= snapshot seq) are skipped on replay, so a crash
+    between the rename and the reset cannot corrupt or regress the cache.
+    """
+    VERSION = 1
+    JOURNAL_MAGIC = b"NGJRNL01"
+    JOURNAL_VERSION = 1
+    JOURNAL_HEADER = struct.Struct("<8sIQ")   # magic, version, fingerprint digest
+    JOURNAL_MAX_RECORD = 4096                 # sanity bound for a single record payload
+
+    def __init__(self, path, model_fp, n_grams=(16, 8), min_match=8, max_cont=15,
+                 max_entries=200_000, min_conf=0.4, journal=True, journal_max_bytes=8 << 20):
+        self.config_path = Path(path)      # what the user configured (file or directory)
+        self.path = ngram_cache_path(path, model_fp)  # the file that belongs to this model
+        self.model_fp = model_fp
+        self.n_grams = tuple(sorted({n for n in n_grams if n >= min_match} | {min_match}, reverse=True))
+        self.max_cont = max_cont
+        self.max_n = max(self.n_grams)
+        self.max_entries = max_entries
+        self.min_conf = min_conf
+        self.map = {}      # hash64 -> [key_bytes, cont_bytes, kept, tries]
+        self.dirty = False
+        self.journal_enabled = bool(journal)
+        self.journal_path = Path(str(self.path) + ".journal")
+        self.journal_max_bytes = max(1024, int(journal_max_bytes))
+        self._journal_fp = int.from_bytes(hashlib.blake2b(str(model_fp).encode(), digest_size=8).digest(), "little")
+        self._seq = 0              # last sequence number written to the journal
+        self._dirty_keys = set()   # hashes changed since the last journal append/snapshot
+        self.load()
+
+    @staticmethod
+    def _h(key_bytes):
+        return int.from_bytes(hashlib.blake2b(key_bytes, digest_size=8).digest(), "little")
+
+    @staticmethod
+    def _pack(toks):
+        return struct.pack(f"<{len(toks)}i", *toks)
+
+    @staticmethod
+    def _unpack(blob):
+        return list(struct.unpack(f"<{len(blob) // 4}i", blob))
+
+    def _trim(self):
+        """Keep the map within max_entries (FIFO): a snapshot written with a larger limit, or a
+        replay that added faster than one eviction per record, must not leave it oversized."""
+        while len(self.map) > self.max_entries:
+            self.map.pop(next(iter(self.map)))
+
+    def _journal_header(self):
+        return self.JOURNAL_HEADER.pack(self.JOURNAL_MAGIC, self.JOURNAL_VERSION, self._journal_fp)
+
+    def load(self):
+        blob = None
+        try:
+            with open(self.path, "rb") as f:
+                blob = pickle.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # corrupt/truncated: start clean instead of refusing to serve
+            print(f"n-gram cache: ignoring {self.path}: {e}", flush=True)
+        if blob is not None:
+            if blob.get("version") != self.VERSION or blob.get("model") != self.model_fp:
+                print(f"n-gram cache: {self.path} belongs to another model/version; starting empty", flush=True)
+            else:
+                self.map = blob.get("map", {})
+                self._seq = int(blob.get("seq", 0) or 0)
+        if self.journal_enabled:
+            self._journal_replay()
+        self._trim()
+
+    def _journal_replay(self):
+        try:
+            data = self.journal_path.read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            print(f"n-gram cache: cannot read {self.journal_path}: {e}", flush=True)
+            return
+        hdr = self.JOURNAL_HEADER.size
+        if len(data) < hdr:
+            if data:
+                print(f"n-gram cache: {self.journal_path} has a truncated header; ignoring", flush=True)
+            return
+        magic, ver, fp8 = self.JOURNAL_HEADER.unpack_from(data, 0)
+        if magic != self.JOURNAL_MAGIC or ver != self.JOURNAL_VERSION or fp8 != self._journal_fp:
+            print(f"n-gram cache: {self.journal_path} belongs to another model/version; discarding", flush=True)
+            try:
+                self.journal_path.unlink()
+            except OSError:
+                pass
+            return
+        pos = hdr
+        applied = skipped = 0
+        while pos + 8 <= len(data):
+            ln, = struct.unpack_from("<I", data, pos)
+            if ln < 18 or ln > self.JOURNAL_MAX_RECORD or pos + 8 + ln > len(data):
+                print(f"n-gram cache: journal truncated at byte {pos}; keeping the records before it", flush=True)
+                break
+            payload = data[pos + 4:pos + 4 + ln]
+            crc, = struct.unpack_from("<I", data, pos + 4 + ln)
+            rec_at = pos
+            if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+                print(f"n-gram cache: journal CRC mismatch at byte {rec_at}; keeping the records before it", flush=True)
+                break
+            pos += 8 + ln
+            seq, h, klen = struct.unpack_from("<QQH", payload, 0)
+            o = 18
+            key = payload[o:o + 4 * klen]
+            o += 4 * klen
+            clen, = struct.unpack_from("<H", payload, o)
+            o += 2
+            cont = payload[o:o + 4 * clen]
+            o += 4 * clen
+            if o + 8 != len(payload) or len(key) != 4 * klen or len(cont) != 4 * clen or self._h(key) != h:
+                print(f"n-gram cache: journal record at byte {rec_at} is malformed; stopping", flush=True)
+                break
+            kept, tries = struct.unpack_from("<II", payload, o)
+            if seq <= self._seq:
+                skipped += 1
+                continue
+            self.map[h] = [key, cont, kept, tries]
+            self._seq = seq
+            if len(self.map) > self.max_entries:
+                self.map.pop(next(iter(self.map)))  # FIFO eviction
+            applied += 1
+        if applied or skipped:
+            print(f"n-gram cache: journal replayed {applied} entries ({skipped} already in the snapshot)", flush=True)
+
+    def _journal_append(self):
+        frames = bytearray()
+        for h in self._dirty_keys:
+            e = self.map.get(h)
+            if e is None:
+                continue
+            key, cont, kept, tries = e
+            self._seq += 1
+            payload = (struct.pack("<QQH", self._seq, h, len(key) // 4) + key
+                       + struct.pack("<H", len(cont) // 4) + cont
+                       + struct.pack("<II", kept, tries))
+            frames += struct.pack("<I", len(payload)) + payload + struct.pack("<I", zlib.crc32(payload) & 0xFFFFFFFF)
+        if frames:
+            # the journal may have been removed (or the reset interrupted) while the snapshot
+            # exists: never append records to a file without the header.
+            try:
+                size = self.journal_path.stat().st_size
+            except OSError:
+                size = 0
+            with open(self.journal_path, "ab" if size >= self.JOURNAL_HEADER.size else "wb") as f:
+                if size < self.JOURNAL_HEADER.size:
+                    f.write(self._journal_header())
+                f.write(frames)
+                f.flush()
+                os.fsync(f.fileno())
+        self._dirty_keys.clear()
+        self.dirty = False
+
+    def _reset_journal(self):
+        if not self.journal_enabled:
+            return
+        try:
+            tmp = str(self.journal_path) + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(self._journal_header())
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.journal_path)
+        except Exception as e:
+            print(f"n-gram cache: journal reset failed: {e}", flush=True)
+
+    def _fsync_dir(self):
+        try:
+            dfd = os.open(str(self.path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+    def compact(self):
+        """Fold everything into a new snapshot (tmp + fsync + atomic rename), then reset the journal."""
+        tmp = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            t0 = time.perf_counter()
+            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=self.path.name + ".")
+            with os.fdopen(fd, "wb") as f:
+                pickle.dump({"version": self.VERSION, "model": self.model_fp,
+                             "seq": self._seq, "map": self.map}, f,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            tmp = None  # renamed: no longer a temporary file
+            self._fsync_dir()
+            # only after the snapshot is durable: a crash in between is harmless, the records are
+            # already covered (seq <= snapshot seq) and replay skips them
+            self._reset_journal()
+            self.dirty = False
+            self._dirty_keys.clear()
+            dt = time.perf_counter() - t0
+            if dt >= 0.5:
+                print(f"n-gram cache: snapshot took {dt*1000:.0f} ms for {len(self.map)} entries", flush=True)
+        except Exception as e:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            print(f"n-gram cache: save failed: {e}", flush=True)
+
+    def save(self):
+        if not self.dirty:
+            return
+        if not self.journal_enabled:
+            self.compact()
+            return
+        # no snapshot yet, or a burst too large for the journal: write one directly
+        if (not self.path.exists() or not self._dirty_keys
+                or len(self._dirty_keys) * 160 >= self.journal_max_bytes):
+            self.compact()
+            return
+        self._journal_append()
+        try:
+            if self.journal_path.stat().st_size >= self.journal_max_bytes:
+                self.compact()
+        except OSError:
+            pass
+
+    def close(self):
+        """Clean shutdown: fold the journal into a snapshot so the next start reads a single file."""
+        if not self.journal_enabled:
+            self.save()
+            return
+        try:
+            pending = self.journal_path.stat().st_size > self.JOURNAL_HEADER.size
+        except OSError:
+            pending = False
+        if self.dirty or pending or not self.path.exists():
+            self.compact()
+
+    def propose(self, seq, max_k):
+        """Longest n-gram match wins; returns (draft tokens, matched suffix) or ([], None)."""
+        if max_k <= 0:
+            return [], None
+        for n in self.n_grams:
+            if len(seq) < n:
+                continue
+            kb = self._pack(seq[-n:])
+            e = self.map.get(self._h(kb))
+            if e is None or e[0] != kb:  # miss or hash collision
+                continue
+            kept, tries = e[2], e[3]
+            if tries >= 2 and kept / tries < self.min_conf:
+                continue
+            return self._unpack(e[1])[:max_k], list(seq[-self.max_n:])
+        return [], None
+
+    def note(self, suffix, kept, drafted):
+        """Count the check on every n-gram of the suffix, so a bad entry cannot hide behind a shorter one."""
+        for n in self.n_grams:
+            if len(suffix) < n:
+                continue
+            kb = self._pack(suffix[-n:])
+            h = self._h(kb)
+            e = self.map.get(h)
+            if e is None or e[0] != kb:
+                continue
+            e[2] += kept
+            e[3] += drafted
+            self._dirty_keys.add(h)
+        self.dirty = True
+
+    def index(self, seq, start=0):
+        """Add the n-grams ending at/after `start` (the generated part) with their continuation."""
+        added = 0
+        for end in range(max(1, start), len(seq)):
+            cont = seq[end:end + self.max_cont]
+            if not cont:
+                break
+            cb = self._pack(cont)
+            for n in self.n_grams:
+                if end < n:
+                    continue
+                kb = self._pack(seq[end - n:end])
+                h = self._h(kb)
+                old = self.map.get(h)
+                if old is not None:
+                    if old[0] != kb:  # collision: keep the incumbent
+                        continue
+                    old[1] = cb
+                    self._dirty_keys.add(h)
+                else:
+                    if len(self.map) >= self.max_entries:
+                        self.map.pop(next(iter(self.map)))  # FIFO eviction
+                    self.map[h] = [kb, cb, 0, 0]
+                    self._dirty_keys.add(h)
+                    added += 1
+        # updating an existing continuation also has to reach the journal, so dirty_keys counts too
+        self.dirty = self.dirty or added > 0 or bool(self._dirty_keys)
+        return added
+
+
 class OutputParser:
     """Turns generated token ids into reasoning / text deltas and tool calls, as they arrive."""
 
@@ -846,6 +1206,39 @@ class Server:
         # running totals for GET /stats (the Omarchy panel's speed line); written only under self.lock
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
+        # external n-gram cache (ARCANGEL_NGRAM_CACHE / --ngram-cache): the copy-drafting index persists
+        # across requests and restarts. It is a second source of copy drafts, so it needs the copy path.
+        self.ngram = None
+        self._ngram_req = 0
+        # persist after every response by default: a crash must not lose the n-grams just learned.
+        # a seeded cache of hundreds of thousands of entries makes the full pickle rewrite expensive,
+        # so ARCANGEL_NGRAM_SAVE_EVERY (N > 1) batches it again.
+        try:
+            self._ngram_save_every = max(1, int(os.environ.get("ARCANGEL_NGRAM_SAVE_EVERY", "1")))
+        except ValueError:
+            self._ngram_save_every = 1
+        # append-only journal: save() writes only the entries that changed, so a 200k-entry cache
+        # does not pay a full pickle rewrite after every response. 0/off/false/no disables it.
+        _jrnl = os.environ.get("ARCANGEL_NGRAM_JOURNAL", "1").strip().lower()
+        _jrnl_on = _jrnl not in ("0", "off", "false", "no")
+        try:
+            _jrnl_mb = max(1, int(os.environ.get("ARCANGEL_NGRAM_JOURNAL_MAX_MB", "8")))
+        except ValueError:
+            _jrnl_mb = 8
+        if getattr(args, "ngram_cache", None):
+            if not getattr(args, "spec_copy", False):
+                args.spec_copy = True
+            self.ngram = ExternalNGramCache(args.ngram_cache, model_fingerprint(args.model),
+                                            min_match=getattr(args, "spec_min_match", 8),
+                                            max_entries=getattr(args, "ngram_max_entries", 200000),
+                                            min_conf=getattr(args, "ngram_min_conf", 0.4),
+                                            journal=_jrnl_on, journal_max_bytes=_jrnl_mb << 20)
+            where = str(self.ngram.path)
+            if self.ngram.path != self.ngram.config_path:
+                where += f" (per-model in {self.ngram.config_path})"
+            print(f"n-gram cache: {len(self.ngram.map)} entries, {where} "
+                  f"(journal {'on' if _jrnl_on else 'off'}, {_jrnl_mb} MB)", flush=True)
+            atexit.register(self.ngram.close)
 
     def render(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
@@ -889,6 +1282,16 @@ class Server:
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
         mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "1"))
+        conf_thr = float(os.environ.get("ARCANGEL_SPEC_CONF", "0") or 0.0)
+        conf_file = os.environ.get("ARCANGEL_SPEC_CONF_FILE")
+        if conf_file:
+            try:
+                conf_thr = float(open(conf_file).read().strip() or 0.0)
+            except OSError:
+                pass
+        conf_dbg = bool(os.environ.get("ARCANGEL_SPEC_CONF_DEBUG", ""))
+        conf_enabled = self.eng.has_mtp and hasattr(self.eng.lib, "ink_mtp_draft_conf") and (conf_thr > 0 or conf_dbg)
+        mtp_conf_total = mtp_conf_gated = 0
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
@@ -896,6 +1299,8 @@ class Server:
         copy_cur = copy_k
         min_match = int(getattr(self.args, "spec_min_match", 8))
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
+        ext = self.ngram if spec_copy else None  # persistent n-gram cache (same n-grams, across requests)
+        ngram_steps = ngram_drafted = ngram_accepted = 0
         spec_steps = spec_drafted = spec_accepted = 0
         last_gone_check = 0
         n_gen, finish = 0, "length"
@@ -923,19 +1328,36 @@ class Server:
                     break
             draft = []
             draft_q = None
+            draft_conf = None
             copy_draft = False
+            ngram_ctx = None
             _p0 = time.perf_counter()
             if drafter is not None:
                 drafter.append(t)
                 max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 draft = drafter.propose(max_draft)
                 copy_draft = bool(draft)
+            if not draft and ext is not None:
+                max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                draft, ngram_ctx = ext.propose(drafter.seq, max_draft)
             _p1 = time.perf_counter()
             _prof["copy"] += _p1 - _p0
             if not draft and spec_mtp:
                 max_draft = min(mtp_k, getattr(self.eng, "max_check", 4) - 1, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
-                    draft = self.eng.mtp_draft(t, pos, max_draft)
+                    if conf_enabled:
+                        draft, margin = self.eng.mtp_draft_conf(t, pos, max_draft)
+                        if draft:
+                            mtp_conf_total += 1
+                            if conf_thr > 0 and margin < conf_thr:
+                                mtp_conf_gated += 1
+                                if conf_dbg:
+                                    print(f"mtpconf margin={margin:.3f} drafted={len(draft)} accepted=- gated", flush=True)
+                                draft = []
+                            else:
+                                draft_conf = margin
+                    else:
+                        draft = self.eng.mtp_draft(t, pos, max_draft)
                 _prof["mtp"] += time.perf_counter() - _p1
             elif not draft and spec_dflash2:
                 max_draft = min(7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
@@ -982,9 +1404,16 @@ class Server:
                         a, next_tok = verify_accept_spec_probabilistic(draft, draft_q, vlogits, temp, top_p, top_k, rng)
                     else:
                         a, next_tok = verify_accept_probabilistic(draft, vlogits, temp, top_p, top_k, rng)
+                if conf_dbg and draft_conf is not None:
+                    print(f"mtpconf margin={draft_conf:.3f} drafted={len(draft)} accepted={a}", flush=True)
                 spec_steps += 1
                 spec_drafted += len(draft)
                 spec_accepted += a
+                if ngram_ctx is not None:
+                    ngram_steps += 1
+                    ngram_drafted += len(draft)
+                    ngram_accepted += a
+                    ext.note(ngram_ctx, a, len(draft))
                 if copy_draft:
                     copy_cur = copy_long if a == len(draft) else copy_k if 2 * a < len(draft) else copy_cur
                 stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
@@ -1020,6 +1449,14 @@ class Server:
                     for kind, val in parser.take():
                         emit(kind, val)
         t2 = time.time()
+        if ext is not None:
+            added = ext.index(drafter.seq, len(toks))
+            self._ngram_req += 1
+            if self._ngram_req % self._ngram_save_every == 0:
+                ext.save()
+            if os.environ.get("ARCANGEL_NGRAM_DEBUG"):
+                print(f"n-gram cache: +{added} entries ({len(ext.map)} total), "
+                      f"{ngram_accepted}/{ngram_drafted} drafted tokens kept in {ngram_steps} checks", flush=True)
         if os.environ.get("ARCANGEL_PROF"):  # developer aid: where the generation time went
             print("gen profile (s): " + ", ".join(f"{k} {v:.2f}" for k, v in _prof.items()) + f", total {t2 - t1:.2f}", flush=True)
         if os.environ.get("ARCANGEL_TRACE"):  # developer aid: the token ids of every request, one JSON line each
@@ -1038,9 +1475,18 @@ class Server:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
             timing["spec_accepted"] = spec_accepted
+            if conf_thr > 0 or conf_dbg:
+                timing["spec_gated"] = mtp_conf_gated
+        if ext is not None:
+            timing["ngram_steps"] = ngram_steps
+            timing["ngram_drafted"] = ngram_drafted
+            timing["ngram_accepted"] = ngram_accepted
         spec_note = ""
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
+        if conf_thr > 0 or conf_dbg:
+            print(f"mtp conf gate: threshold {conf_thr}, gated {mtp_conf_gated} of {mtp_conf_total} MTP drafts "
+                  f"({mtp_conf_total - mtp_conf_gated} checked)", flush=True)
         print(f"request: prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
               f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
         st = self.stats
@@ -1219,7 +1665,16 @@ def main():
                          "combines with --spec-copy (copy matches first); default: ARCANGEL_DFLASH2")
     ap.add_argument("--no-spec-dflash2", action="store_true", help="do not use the DFlash2 drafter (overrides --spec-dflash2)")
     ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
-    ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
+    ap.add_argument("--spec-min-match", type=int, default=int(os.environ.get("ARCANGEL_SPEC_MIN_MATCH", "8")), help="minimum suffix match length for copy drafting")
+    ap.add_argument("--ngram-cache", default=os.environ.get("ARCANGEL_NGRAM_CACHE") or None,
+                    help="persistent n-gram cache for copy drafting (empty: off). A directory keeps one "
+                         "file per loaded model; a plain file keeps one shared cache; ARCANGEL_NGRAM_CACHE")
+    ap.add_argument("--ngram-max-entries", type=int,
+                    default=int(os.environ.get("ARCANGEL_NGRAM_MAX_ENTRIES", "200000")),
+                    help="cap on cached n-grams (FIFO eviction); ARCANGEL_NGRAM_MAX_ENTRIES")
+    ap.add_argument("--ngram-min-conf", type=float,
+                    default=float(os.environ.get("ARCANGEL_NGRAM_MIN_CONF", "0.4")),
+                    help="stop proposing an entry after 2 tries below this kept/tries ratio; ARCANGEL_NGRAM_MIN_CONF")
     args = ap.parse_args()
     server = Server(args)
     class Quiet(ThreadingHTTPServer):
@@ -1229,6 +1684,7 @@ def main():
             super().handle_error(request, client_address)
 
     httpd = Quiet((args.host, args.port), make_handler(server))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # systemd stop: atexit saves the n-gram cache
     print(f"listening on http://{args.host}:{args.port}", flush=True)
     httpd.serve_forever()
 

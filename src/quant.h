@@ -104,6 +104,12 @@ constexpr BlockShape shape(uint32_t t) {
         case IQ2_SR: return {256, 82};
         case NVFP4R: return {64, 36};
         case Q2_0R: return {64, 18};
+        case 2018: return {256, 98};
+        case 2021: return {256, 110};
+        case 2023: return {256, 136};
+        case 2032: return {256, 144};
+        case 2033: return {256, 176};
+        case 2034: return {256, 210};
         default: return {0, 0};
     }
 }

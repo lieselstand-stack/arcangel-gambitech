@@ -22,7 +22,9 @@ int main(int argc, char ** argv) {
     std::printf("loaded in %.1f s: %.2f GiB VRAM, %.2f GiB host\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.device_bytes / 1073741824.0,
                 m.host_bytes / 1073741824.0);
-    ink::qwen4::Engine eng(q, m, n_prompt + n_dec + 16);
+    if (getenv("Q4_LOAD_ONLY")) return 0;  // placement check only: no Engine, no inference
+    const int nctx = getenv("Q4_NCTX") ? std::atoi(getenv("Q4_NCTX")) : n_prompt + n_dec + 16;  // emulate the app's context
+    ink::qwen4::Engine eng(q, m, nctx);
     int pos = 0, tok = 760;
     std::vector<int32_t> prompt(n_prompt);
     for (int i = 0; i < n_prompt; ++i) prompt[i] = 1000 + (int32_t) ((i * 7919ull) % 150000);
@@ -191,18 +193,25 @@ int main(int argc, char ** argv) {
     eng.step(tok, pos++);
     t0 = std::chrono::steady_clock::now();
     static const bool am = getenv("Q4_BENCH_LOGITS") == nullptr;  // default: the greedy entry point (no logits copy)
+    std::vector<int32_t> gen;  // greedy tokens, printed only with Q4_PRINT_TOKENS (correctness/determinism checks)
     for (int i = 0; i < n_dec; ++i) {
         if (am) {
             tok = eng.step_argmax(tok, pos++);
-            continue;
+        } else {
+            const auto & lg = eng.step(tok, pos++);
+            int b = 0;
+            for (int v = 1; v < (int) lg.size(); ++v) if (lg[v] > lg[b]) b = v;
+            tok = b;
         }
-        const auto & lg = eng.step(tok, pos++);
-        int b = 0;
-        for (int v = 1; v < (int) lg.size(); ++v) if (lg[v] > lg[b]) b = v;
-        tok = b;
+        gen.push_back(tok);
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("decode: %d tokens, %.2f ms/token, %.2f tok/s\n", n_dec, 1000 * s / n_dec, n_dec / s);
+    if (getenv("Q4_PRINT_TOKENS")) {
+        std::printf("tokens:");
+        for (int32_t t : gen) std::printf(" %d", t);
+        std::printf("\n");
+    }
     if (getenv("Q4_CACHECHECK")) eng.check_cache();
     std::printf("free VRAM after the run: %.0f MiB\n", ink::describe(q.get_device()).free_bytes / 1048576.0);
 }

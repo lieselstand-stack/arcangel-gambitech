@@ -3,6 +3,7 @@
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include <dlfcn.h>
+#include <cstring>
 
 #include <algorithm>
 #include <cstdlib>
@@ -28,6 +29,40 @@ static void * ze_sym(const char * name) {
     }();
     return lib ? dlsym(lib, name) : nullptr;
 }
+
+
+// ArcAngel-LowRam: External Memory Mapping (Level Zero). Kept for reference; the fallback B
+// path copies the pre-repacked payload into ordinary pinned host memory instead.
+struct ink_ext_memmap_desc { uint32_t stype; const void* pNext; void* pSystemMemory; uint64_t size; };
+using ze_get_ext_props_fn = int (*)(ze_driver_handle_t, uint32_t*, void*);
+namespace ink {
+void* external_mem_import(const sycl::context& ctx, void* ptr, size_t bytes) {
+    static const auto alloc = (ze_alloc_host_fn) ze_sym("zeMemAllocHost");
+    static const auto driver_get = (int (*)(uint32_t*, ze_driver_handle_t*)) ze_sym("zeDriverGet");
+    static const auto ext_props = (ze_get_ext_props_fn) ze_sym("zeDriverGetExtensionProperties");
+    if (!alloc || !driver_get || !ext_props) return nullptr;
+    struct ExtProp { char name[256]; uint32_t version; };
+    uint32_t nd = 0; if (driver_get(&nd, nullptr) != 0 || !nd) return nullptr;
+    std::vector<ze_driver_handle_t> drv(nd); if (driver_get(&nd, drv.data()) != 0) return nullptr;
+    bool found = false;
+    for (auto d : drv) {
+        uint32_t n = 0; if (ext_props(d, &n, nullptr) != 0 || !n) continue;
+        std::vector<ExtProp> e(n); if (ext_props(d, &n, e.data()) != 0) continue;
+        for (auto& x : e) if (!std::strcmp(x.name, "ZE_extension_external_memmap_sysmem")) found = true;
+    }
+    if (!found) return nullptr;
+    ink_ext_memmap_desc ed{0x00020037, nullptr, ptr, (uint64_t)bytes};
+    ink_ze_host_mem_alloc_desc hd{0x16, &ed, 1u << 4};
+    void* out = nullptr;
+    const int r = alloc(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), &hd, bytes, 4096, &out);
+    return (r == 0 && out == ptr) ? out : nullptr;
+}
+void external_mem_free(const sycl::context& ctx, void* ptr) {
+    if (!ptr) return;
+    static const auto release = (ze_free_fn) ze_sym("zeMemFree");
+    if (release) release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), ptr);
+}
+}  // namespace ink
 
 namespace ink {
 

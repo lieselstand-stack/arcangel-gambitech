@@ -86,7 +86,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         h->file = std::make_unique<ink::GgufFile>(path);
         if (h->file->find("general.architecture") && h->file->get("general.architecture").s == "qwen4exp") {
             h->file.reset();  // the Qwen4 model maps both shards itself
-            h->q = ink::make_queue();
+            h->q = ink::make_queue(getenv("Q4_KPROF") != nullptr);
             h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path);
             h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
             return h.release();
@@ -157,6 +157,18 @@ int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) 
         if (!h->q4 || !h->q4->has_mtp()) throw std::runtime_error("no MTP drafter in this model");
         const auto d = h->q4->draft(token, pos, k);
         for (size_t i = 0; i < d.size(); ++i) out_toks[i] = d[i];
+        return (int) d.size();
+    });
+}
+// same as ink_mtp_draft, plus the top1-top2 logit margin of the first draft (confidence for optional gating)
+int ink_mtp_draft_conf(void * hp, int32_t token, int pos, int k, int32_t * out_toks, float * out_margin) {
+    return guarded([&] {
+        Handle * h = (Handle *) hp;
+        if (!h->q4 || !h->q4->has_mtp()) throw std::runtime_error("no MTP drafter in this model");
+        float margin = 0.0f;
+        const auto d = h->q4->draft(token, pos, k, &margin);
+        for (size_t i = 0; i < d.size(); ++i) out_toks[i] = d[i];
+        if (out_margin) *out_margin = margin;
         return (int) d.size();
     });
 }

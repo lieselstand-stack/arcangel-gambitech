@@ -1,5 +1,7 @@
 // Qwen4-35B-A3B: model loading and a straightforward engine (correctness first). docs/qwen4.md.
 #include "qwen4.h"
+#include "qwen4_cpu.h"
+#include "sample.h"
 
 #include "device.h"
 #include "kernels.h"
@@ -8,6 +10,11 @@
 
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
+#endif
+
+#include <sys/mman.h>
+#ifndef MADV_WILLNEED
+#define MADV_WILLNEED 3
 #endif
 
 #include <algorithm>
@@ -38,6 +45,8 @@ constexpr int FT = 4;  // tokens a fused decode / verify pass (compile-time vari
 constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
 // Q6_K in planes (lossless, the file's bytes): [ql: R x nsb x 128][qh: R x nsb x 64][per superblock: scales[16], d]
 constexpr uint32_t Q6_KP = 2014;
+// ArcAngel-LowRam: repacked K-quant expert formats (portado da v1.2.1, CPU MoE requires them)
+constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
 
 // K/V cache rows (one key's 256 values of one KV head): f16 (512 bytes); 8-bit: 256 int8 + 8 f16 scales (a scale per
 // 32 values, symmetric, amax / 127), 272 bytes; 4-bit: 128 bytes of nibbles (q + 8, value d even in the low nibble) + 8
@@ -319,8 +328,58 @@ template <uint32_t T> inline RowRef exp_row(const uint8_t * base, int r, int row
                 base + (size_t) rows_e * nb * 12 + (size_t) r * nsb * 14};
     } else if constexpr (T == IQ4_XSR) {
         return {base + (size_t) r * nb * 16, base + (size_t) rows_e * nb * 16 + (size_t) r * nsb * 8, nullptr};
+    } else if constexpr (T == Q4_KE) {
+        return {base + (size_t) r * nb * 16, base + (size_t) rows_e * nb * 16 + (size_t) r * nsb * 16, nullptr};
+    } else if constexpr (T == Q5_KE) {
+        return {base + (size_t) r * nb * 16, base + (size_t) rows_e * nb * 16 + (size_t) r * nb * 4,
+                base + (size_t) rows_e * nb * 20 + (size_t) r * nsb * 16};
+    } else if constexpr (T == Q6_KE) {
+        return {base + (size_t) r * nsb * 128, base + (size_t) rows_e * nsb * 128 + (size_t) r * nsb * 64,
+                base + (size_t) rows_e * nsb * 192 + (size_t) r * nsb * 18};
     } else {
         return {base + (size_t) r * rb, nullptr, nullptr};
+    }
+}
+
+// Embedding row -> 32 floats. The file format is kept for IQ4_NL (Q2 models); every other matrix format is repacked
+// on device load into an R layout (quant.h) whose planes (p / aux / aux2) the generic decode32 does not know, so the
+// same math as load_blk() is repeated here for the 32 values of one block.
+inline void emb32(const Wt & E, int64_t row, int e0, float * v) {
+    const int ib = e0 / 32;
+    const uint8_t * rp = E.p + (size_t) row * E.row_bytes;
+    const uint8_t * ra = E.aux ? E.aux + (size_t) row * E.arb : nullptr;
+    const uint8_t * ra2 = E.aux2 ? E.aux2 + (size_t) row * E.arb2 : nullptr;
+    if (E.ktype == q::Q5_KR) {
+        const uint8_t * qs = rp + 16 * ib;
+        const uint32_t qh = *(const uint32_t *) (ra + 8 * ib);
+        const uint16_t sm = *(const uint16_t *) (ra + 8 * ib + 4);
+        const uint32_t dd = *(const uint32_t *) (ra2 + (ib / 8) * 4);
+        const float d = h2f_bits((uint16_t) (dd & 0xFFFFu)), mn = h2f_bits((uint16_t) (dd >> 16));
+        const float sc = (float) (sm & 0xFFu), m = (float) (sm >> 8);
+        for (int j = 0; j < 32; ++j) {
+            int q = (j & 16) ? (qs[j & 15] >> 4) : (qs[j & 15] & 0xF);
+            if ((qh >> j) & 1u) q |= 16;
+            v[j] = d * sc * (float) q - mn * m;
+        }
+    } else if (E.ktype == q::Q4_KR) {
+        const int b = ib / 8, sh = (ib & 1) ? 4 : 0, g = (ib % 8) / 2;
+        const uint8_t * qs = rp + b * 128 + g * 32;
+        const uint16_t sm = *(const uint16_t *) (ra + ib * 2);
+        const uint32_t dd = *(const uint32_t *) (ra2 + b * 4);
+        const float d = h2f_bits((uint16_t) (dd & 0xFFFFu)), mn = h2f_bits((uint16_t) (dd >> 16));
+        const float sc = (float) (sm & 0xFFu), m = (float) (sm >> 8);
+        for (int j = 0; j < 32; ++j) v[j] = d * sc * (float) ((qs[j] >> sh) & 0xF) - mn * m;
+    } else if (E.ktype == q::Q6_KR) {
+        const int8_t * q = (const int8_t *) (rp + 32 * ib);
+        const float d = h2f_bits(*(const uint16_t *) (ra2 + (ib / 8) * 2));
+        const float s0 = d * (float) (int8_t) ra[2 * ib], s1 = d * (float) (int8_t) ra[2 * ib + 1];
+        for (int j = 0; j < 32; ++j) v[j] = (float) q[j] * (j < 16 ? s0 : s1);
+    } else if (E.ktype == q::Q8_0R) {
+        const int8_t * q = (const int8_t *) (rp + 32 * ib);
+        const float d = h2f_bits(*(const uint16_t *) (ra + 2 * ib));
+        for (int j = 0; j < 32; ++j) v[j] = (float) q[j] * d;
+    } else {
+        q::decode32(q::IQ4_NL, rp + (size_t) (e0 / 32) * 18, 0, v);
     }
 }
 
@@ -369,7 +428,36 @@ template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, in
         const float d = h2f_bits(*(const uint16_t *) (rr.a2 + (ib / 8) * 2));
         o.s0 = d * (float) (int8_t) rr.a[2 * ib];
         o.s1 = d * (float) (int8_t) rr.a[2 * ib + 1];
-    } else if constexpr (T == Q6_KP) {
+    } else if constexpr (T == Q4_KE) {
+        const sycl::uint4 qv = *(const sycl::uint4 *) (rr.p + 16 * ib);
+        for (int k = 0; k < 4; ++k) {
+            o.w[k] = (int32_t) (qv[k] & 0x0F0F0F0Fu);
+            o.w[4 + k] = (int32_t) ((qv[k] >> 4) & 0x0F0F0F0Fu);
+        }
+        const uint8_t * hd = rr.a + (ib / 8) * 16;
+#ifdef Q4_KE_CONSTSC  // timing experiment only (wrong output)
+        o.s0 = o.s1 = 0.01f;
+        o.mn = 0.001f;
+        (void) hd;
+#else
+        uint8_t sc, m;
+        q::scale_min_k4(ib % 8, hd + 4, sc, m);
+        o.s0 = o.s1 = h2f_bits(*(const uint16_t *) hd) * (float) sc;
+        o.mn = h2f_bits(*(const uint16_t *) (hd + 2)) * (float) m;
+#endif
+    } else if constexpr (T == Q5_KE) {
+        const sycl::uint4 qv = *(const sycl::uint4 *) (rr.p + 16 * ib);
+        const uint32_t qh = *(const uint32_t *) (rr.a + 4 * ib);
+        for (int k = 0; k < 4; ++k) {
+            o.w[k] = (int32_t) ((qv[k] & 0x0F0F0F0Fu) | hi16x4((qh >> (4 * k)) & 0xFu));
+            o.w[4 + k] = (int32_t) (((qv[k] >> 4) & 0x0F0F0F0Fu) | hi16x4((qh >> (16 + 4 * k)) & 0xFu));
+        }
+        const uint8_t * hd = rr.a2 + (ib / 8) * 16;
+        uint8_t sc, m;
+        q::scale_min_k4(ib % 8, hd + 4, sc, m);
+        o.s0 = o.s1 = h2f_bits(*(const uint16_t *) hd) * (float) sc;
+        o.mn = h2f_bits(*(const uint16_t *) (hd + 2)) * (float) m;
+    } else if constexpr (T == Q6_KP || T == Q6_KE) {
         const int sb = ib / 8, j = ib % 8, n = j / 4, qq = j % 4, sh = (qq >> 1) * 4;
         const sycl::uint4 * lp = (const sycl::uint4 *) (rr.p + sb * 128 + n * 64 + (qq & 1) * 32);
         const sycl::uint4 * hp = (const sycl::uint4 *) (rr.a + sb * 64 + n * 32);
@@ -683,6 +771,9 @@ template <typename F> void dispatch_q8(uint32_t kt, F && f) {
         case IQ3_SR: f(std::integral_constant<uint32_t, IQ3_SR>{}); break;
         case IQ4_XSR: f(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
         case Q6_KP: f(std::integral_constant<uint32_t, Q6_KP>{}); break;
+        case Q4_KE: f(std::integral_constant<uint32_t, Q4_KE>{}); break;
+        case Q5_KE: f(std::integral_constant<uint32_t, Q5_KE>{}); break;
+        case Q6_KE: f(std::integral_constant<uint32_t, Q6_KE>{}); break;
         default: throw std::runtime_error("qwen4: no int8 kernel for format " + std::to_string(kt));
     }
 }
@@ -1426,6 +1517,51 @@ void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols,
     for (auto & x : th) x.join();
 }
 
+void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp) {
+    const size_t nb = cols / 32, nsb = cols / 256, R = rows;
+    const size_t bs = type == q::Q4_K ? 144 : type == q::Q5_K ? 176 : 210;
+    const size_t mat = R * nsb * bs;
+    auto one = [&](int e) {
+        const uint8_t * s0 = src + (size_t) e * mat;
+        uint8_t * d0 = dst + (size_t) e * mat;
+        for (size_t r = 0; r < R; ++r)
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                const uint8_t * b = s0 + (r * nsb + sb) * bs;
+                if (type == q::Q6_K) {
+                    const size_t i = r * nsb + sb;
+                    std::memcpy(d0 + i * 128, b, 128);
+                    std::memcpy(d0 + R * nsb * 128 + i * 64, b + 128, 64);
+                    std::memcpy(d0 + R * nsb * 192 + i * 18, b + 192, 18);
+                    continue;
+                }
+                const uint8_t * qs = b + (type == q::Q4_K ? 16 : 48);
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t v[32];
+                    for (int i = 0; i < 32; ++i) {
+                        const uint8_t byte = qs[32 * (j / 2) + i];
+                        v[i] = (j & 1) ? byte >> 4 : byte & 15;
+                    }
+                    uint8_t * o = d0 + (r * nb + sb * 8 + j) * 16;
+                    for (int k = 0; k < 16; ++k) o[k] = (uint8_t) (v[k] | (v[16 + k] << 4));
+                    if (type == q::Q5_K) {
+                        uint32_t hb = 0;
+                        for (int i = 0; i < 32; ++i) hb |= (uint32_t) ((b[16 + i] >> j) & 1) << i;
+                        std::memcpy(d0 + R * nb * 16 + (r * nb + sb * 8 + j) * 4, &hb, 4);
+                    }
+                }
+                std::memcpy(d0 + R * nb * (type == q::Q4_K ? 16 : 20) + (r * nsb + sb) * 16, b, 16);  // d, dmin, scales
+            }
+    };
+    std::vector<std::thread> th;
+    std::atomic<int> next{0};
+    const int nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    for (int i = 0; i < nth; ++i)
+        th.emplace_back([&] {
+            for (int e; (e = next.fetch_add(1)) < n_exp;) one(e);
+        });
+    for (auto & x : th) x.join();
+}
+
 Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
     f0_ = std::make_unique<GgufFile>(path);
     const GgufFile & f = *f0_;
@@ -1481,8 +1617,37 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
+    const bool lowram = getenv("Q4_LOWRAM") != nullptr && f.find("qwen4exp.repacked_payload") != nullptr;
+    // Q4_LOWRAM host budget: whole MoE blocks stay in host memory while they fit; the remaining blocks are kept in
+    // VRAM only (their repacked payload is copied as-is), so the host side fits the machine's RAM. 0 = no limit.
+    const uint64_t host_budget = getenv("Q4_HOST_GB") ? (uint64_t) (atof(getenv("Q4_HOST_GB")) * 1073741824.0) : 0;
     auto load = [&](const GgufTensor & t, bool host) {
         Wt w;
+        if (lowram && !host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
+            (t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
+            // Q4_KE/Q5_KE/Q6_KE: the per-expert planes exp_row reads. The global-plane Q*_KR repack (load_weight) is
+            // valid for one matrix at a time; on a 3D expert block every expert would read its neighbour's bytes
+            // (that is what made the MTP block's mtp_b fault when the block was kept in VRAM). The upstream loader
+            // only took this path for host placement, so stage the repack in host memory and upload it.
+            uint8_t * dst = sycl::malloc_device<uint8_t>(t.n_bytes, q_);
+            if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
+            allocs_.push_back(dst);
+            std::vector<uint8_t> tmp(t.n_bytes);
+            repack_experts_k(t.type, t.data, tmp.data(), (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+            q_.memcpy(dst, tmp.data(), tmp.size()).wait();
+            f.release(t.data, t.n_bytes);
+            device_bytes += t.n_bytes;
+            w.type = t.type;
+            w.ktype = t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
+            for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
+            w.row_bytes = row_bytes_of(t.type, t.ne[0]);  // nsb * block bytes: es.g is then the per-expert stride
+            w.p = dst;
+            const size_t rows = (size_t) (t.n_elements() / t.ne[0]), nb = (size_t) t.ne[0] / 32, nsb = (size_t) t.ne[0] / 256;
+            if (w.ktype == Q4_KE) { w.aux = dst + rows * nb * 16; w.arb = nsb * 16; }
+            else if (w.ktype == Q5_KE) { w.aux = dst + rows * nb * 16; w.arb = nb * 4; w.aux2 = dst + rows * nb * 20; w.arb2 = nsb * 16; }
+            else { w.aux = dst + rows * nsb * 128; w.arb = nsb * 64; w.aux2 = dst + rows * nsb * 192; w.arb2 = nsb * 18; }
+            return w;
+        }
         if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
             const size_t rows = (size_t) t.ne[1], nsb = (size_t) t.ne[0] / 256;
@@ -1558,6 +1723,28 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         }
         for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
         w.row_bytes = row_bytes_of(t.type, t.ne[0]);
+        // ArcAngel-LowRam fallback B: payload already repacked on disk -> copy it as-is (host for the RAM budget,
+        // VRAM for the blocks kept device-resident) without repacking. row_bytes stays the ORIGINAL format's size.
+        if (lowram && t.type >= 2018 && t.type <= 2034) {
+            uint8_t* d0 = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_) : sycl::malloc_device<uint8_t>(t.n_bytes, q_);
+            if (!d0) throw std::runtime_error("qwen4: pinned allocation failed for " + t.name);
+            if (host) std::memcpy(d0, t.data, t.n_bytes);
+            else q_.memcpy(d0, t.data, t.n_bytes).wait();
+            allocs_.push_back(d0);
+            const uint32_t kt = t.type, ot = (kt==2018)?q::IQ3_XXS:(kt==2021)?q::IQ3_S:(kt==2023)?q::IQ4_XS:(kt==2032)?q::Q4_K:(kt==2033)?q::Q5_K:q::Q6_K;
+            w.type = ot; w.ktype = kt;
+            const size_t rows = (size_t)(t.n_elements() / t.ne[0]), nb = (size_t)t.ne[0]/32, nsb = (size_t)t.ne[0]/256;
+            if (kt == 2018) { w.aux = d0+rows*nb*8; w.arb = nb*4; w.aux2 = d0+rows*nb*12; w.arb2 = nsb*2; }
+            else if (kt == 2021) { w.aux = d0+rows*nb*8; w.arb = nb*4; w.aux2 = d0+rows*nb*12; w.arb2 = nsb*14; }
+            else if (kt == 2023) { w.aux2 = d0+rows*nb*16; w.arb2 = nsb*8; }
+            else if (kt == 2032) { w.aux = d0+rows*nb*16; w.arb = nsb*16; }
+            else if (kt == 2033) { w.aux = d0+rows*nb*16; w.arb = nb*4; w.aux2 = d0+rows*nb*20; w.arb2 = nsb*16; }
+            else { w.aux = d0+rows*nsb*128; w.arb = nsb*64; w.aux2 = d0+rows*nsb*192; w.arb2 = nsb*18; }
+            (host ? host_bytes : device_bytes) += t.n_bytes;
+            f.release(t.data, t.n_bytes);  // do not leave a page-cache copy of the payload behind
+            w.p = d0;
+            return w;
+        }
         uint8_t * dst = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_) : sycl::malloc_device<uint8_t>(t.n_bytes, q_);
         if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
         allocs_.push_back(dst);
@@ -1622,9 +1809,16 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        bool ehost = true;  // the whole block goes one way: a block split across host/VRAM would not save RAM
+        if (lowram && host_budget) {
+            const size_t nb = need(f, b + "ffn_gate_exps.weight").n_bytes + need(f, b + "ffn_up_exps.weight").n_bytes +
+                              need(f, b + "ffn_down_exps.weight").n_bytes;
+            ehost = host_bytes + nb <= host_budget;
+        }
+        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), ehost);
+        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), ehost);
+        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), ehost);
+        L.host_exps = ehost;
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -1792,6 +1986,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     cq_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
     // batched path scratch: a chunk of TB_ tokens (big: the prompt chunk; small: 128 rows for decode, checks, MTP rows
     // and short prompts; the big set may be lent from the expert cache, see lend_begin)
+    cache_hostonly_ = getenv("Q4_CACHE_HOSTONLY") != nullptr;
     const int big_tb = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
     const int small_tb = std::min(128, big_tb);
     {
@@ -1838,8 +2033,8 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     // staging (big_b + two areas for the experts outside slots [0, S1))
     int64_t S_total = std::min<int64_t>(h.n_expert, ((int64_t) fr - (int64_t) margin) / (int64_t) per_slot), V = 0;
     while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b + 2 * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_) ++V;
-    lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= 16 &&
-            S_total > nolend;
+    lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && !cache_hostonly_ && nolend < h.n_expert &&
+            S_total - V >= 16 && S_total > nolend;
     if (lend_) {
         slots_ = (int) S_total;
         S1_ = (int) (S_total - V);
@@ -1862,6 +2057,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             set_scratch(bs_big_);  // permanent
         }
         bstage_n_ = h.n_expert - slots_;
+        if (getenv("Q4_BSTAGE")) bstage_n_ = std::max(0, std::min(bstage_n_, atoi(getenv("Q4_BSTAGE"))));
         if (bstage_n_) {
             bstage_ = sycl::malloc_device<uint8_t>((size_t) 2 * bstage_n_ * max_expert_, q_);
             if (!bstage_) throw std::runtime_error("qwen4 engine: staging allocation failed");
@@ -1894,12 +2090,13 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     {
         size_t lofs = 0;
         for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
-            cache_.push_back(S1_ ? sycl::malloc_device<uint8_t>((size_t) S1_ * esz_[il].total, q_) : nullptr);
-            if (S1_ && !cache_.back()) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
+            const bool want_cache = S1_ && (!cache_hostonly_ || m.layers[il].host_exps);
+            cache_.push_back(want_cache ? sycl::malloc_device<uint8_t>((size_t) S1_ * esz_[il].total, q_) : nullptr);
+            if (want_cache && !cache_.back()) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
             if (cache_.back()) allocs_.push_back(cache_.back());
             cache2_.push_back(lend_ ? lend_base_ + lofs : nullptr);
             lofs += (size_t) (slots_ - S1_) * esz_[il].total;
-            for (int sl = 0; sl < slots_; ++sl) load_slot(il, sl, sl);
+            if (cache_.back()) for (int sl = 0; sl < slots_; ++sl) load_slot(il, sl, sl);
         }
     }
     q_.wait();
@@ -1969,6 +2166,17 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         upload_cmap();
         q_.wait();
     }
+    if (cache_hostonly_) {
+        int cl = 0;
+        size_t cb = 0;
+        for (int il = 0; il < (int) cache_.size(); ++il)
+            if (cache_[il]) {
+                ++cl;
+                cb += (size_t) slots_ * esz_[il].total;
+            }
+        std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts on %d host layers (%.2f GiB), prompt chunk %d\n", slots_,
+                     h.n_expert, cl, (double) cb / 1073741824.0, big_tb);
+    } else
     std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s\n", slots_, h.n_expert,
                  (double) slots_ * per_slot / 1073741824.0, big_tb,
                  lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "");
@@ -2054,6 +2262,7 @@ void Engine::lend_end() {
 }
 
 void Engine::load_slot(int il, int sl, int e) {
+    if (!cache_[il]) return;
     const Layer & L = m_.layers[il];
     const ExpertSizes & es = esz_[il];
     uint8_t * dst = slot_ptr(il, sl);
@@ -2073,10 +2282,18 @@ void Engine::upload_cmap() {
     q_.memcpy(cmap_dev_, cmap_host_.data(), cmap_host_.size() * sizeof(int32_t));
 }
 
+void Engine::drain_fills() {
+    if (cpu_ && fq_) {
+        fq_->wait();
+        std::fill(fill_pend_.begin(), fill_pend_.end(), 0);
+    }
+}
+
 void Engine::pull_cache() {
+    drain_fills();
     if (!dcache_ || !dcache_dirty_) return;
     const Hp & h = m_.hp;
-    const int nL = h.n_layer, NE = h.n_expert;
+    const int nL = nld_, NE = h.n_expert;
     std::vector<int32_t> cm((size_t) nL * NE), se((size_t) nL * std::max(slots_, 1));
     std::vector<float> sc((size_t) nL * NE);
     q_.memcpy(cm.data(), cmap_dev_, cm.size() * sizeof(int32_t));
@@ -2094,10 +2311,12 @@ void Engine::pull_cache() {
 
 // developer aid (Q4_CACHECHECK): every cached expert's slot bytes against its host copy
 void Engine::check_cache() {
+    drain_fills();
     pull_cache();
     const Hp & h = m_.hp;
     long bad = 0, n = 0;
-    for (int il = 0; il < h.n_layer; ++il) {
+    for (int il = 0; il < nld_; ++il) {
+        if (!cache_[il]) continue;
         const Layer & L = m_.layers[il];
         const ExpertSizes & es = esz_[il];
         std::vector<uint8_t> v(es.g + es.u + es.d);
@@ -2128,10 +2347,11 @@ void Engine::check_cache() {
 }
 
 void Engine::push_cache() {
+    drain_fills();
     upload_cmap();
     if (!dcache_) return;
     const Hp & h = m_.hp;
-    const int nL = h.n_layer, NE = h.n_expert;
+    const int nL = nld_, NE = h.n_expert;
     std::vector<int32_t> se((size_t) nL * std::max(slots_, 1));
     std::vector<float> sc((size_t) nL * NE);
     for (int il = 0; il < nL; ++il) {
@@ -2146,7 +2366,7 @@ void Engine::refresh_cache(bool trunk) {
     const Hp & h = m_.hp;
     if (!slots_) return;
     pull_cache();
-    if (dcache_ && !trunk && !h.has_mtp) return;
+    if (dcache_ && !trunk && nld_ == h.n_layer + (h.has_mtp ? 1 : 0)) return;  // every layer device-managed
     int loads = 0;
     const auto t0 = std::chrono::steady_clock::now();
     {
@@ -2158,7 +2378,8 @@ void Engine::refresh_cache(bool trunk) {
             for (int e = 0; e < h.n_expert; ++e) cnt_[il][e] += c[(size_t) il * h.n_expert + e];
     }
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
-        if (dcache_ && !trunk && il < h.n_layer) continue;  // the device manages the trunk layers between prompts
+        if (dcache_ && !trunk && il < nld_) continue;  // the device manages these layers between prompts
+        if (!cache_[il]) continue;  // expert block in VRAM: read direct, no cache copy
         std::vector<int> order(h.n_expert);
         for (int e = 0; e < h.n_expert; ++e) order[e] = e;
         const auto & c = cnt_[il];
@@ -2174,7 +2395,7 @@ void Engine::refresh_cache(bool trunk) {
                 load_slot(il, free_slots[f++], order[i]);
                 ++loads;
             }
-        if (!dcache_ || il >= h.n_layer) for (double & v : cnt_[il]) v *= 0.8;
+        if (!dcache_ || il >= nld_) for (double & v : cnt_[il]) v *= 0.8;
     }
     push_cache();
     if (getenv("Q4_PROF")) {
@@ -2499,15 +2720,11 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
     // embedding row (IQ4_NL) -> the 4 streams
     {
         const Wt & E = m_.tok_embd;
-        const uint8_t * row = E.p + (size_t) tok * E.row_bytes;
         float * r = res_;
-        const uint32_t et = E.type;
         q_.parallel_for(sycl::range<1>(D / 32), [=](sycl::id<1> c) {
             float v[32];
-            const q::BlockShape bs = q::shape(et);
             const int e0 = (int) c[0] * 32;
-            if (et == q::IQ4_NL) q::decode32(q::IQ4_NL, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            else q::decode32(et, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
+            emb32(E, tok, e0, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[s * D + e0 + j] = v[j];
         });
@@ -2670,18 +2887,17 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
         int32_t * dt = b_ids_;
         q_.memcpy(dt, toks, (size_t) T * sizeof(int32_t));
         const Wt & E = m_.tok_embd;
-        const uint8_t * ep = E.p;
-        const size_t erb = E.row_bytes;
         float * r = b_res_;
         q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
             float v[32];
-            const uint8_t * row = ep + (size_t) dt[tt] * erb;
-            q::decode32(q::IQ4_NL, row + (e0 / 32) * 18, 0, v);
+            emb32(E, dt[tt], e0, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
-        if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
+        if (E.ktype != q::IQ4_NL && E.ktype != q::Q4_KR && E.ktype != q::Q5_KR && E.ktype != q::Q6_KR &&
+            E.ktype != q::Q8_0R)
+            throw std::runtime_error("qwen4: embedding format " + std::to_string(E.ktype));
     }
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
@@ -2742,23 +2958,34 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
 
 namespace {
 void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out);
+void k_argmax_margin(sycl::queue & q, int T, const float * lg, int V, int32_t * out, float * out_margin);
 }
 
-void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int nlog) {
+void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int nlog, float * out_margin) {
     const Hp & h = m_.hp;
     const int D = h.n_embd, hc = h.hc, HD = hc * D, il = h.n_layer;
     const Layer & L = m_.layers[il];
     Q8 q8{b_q_, b_qd_, b_qs_};
     pf_on_ = false;
+    static const bool mp = getenv("Q4_MTPPROF") != nullptr;  // where a draft's time goes (waits between stages)
+    static double macc[6] = {};
+    static int mn = 0;
+    auto mt0 = std::chrono::steady_clock::now();
+    auto MT = [&](int k) {
+        if (!mp) return;
+        q_.wait();
+        const auto t = std::chrono::steady_clock::now();
+        macc[k] += std::chrono::duration<double, std::micro>(t - mt0).count();
+        mt0 = t;
+    };
     // e = rmsnorm(embedding) * enorm, h = per-stream rmsnorm(h) * hnorm, x_s = eh_proj . [e ; h_s]
     int32_t * dt = b_ids_;
     q_.memcpy(dt, toks, (size_t) R * sizeof(int32_t));
-    const uint8_t * ep = m_.tok_embd.p;
-    const size_t erb = m_.tok_embd.row_bytes;
+    const Wt E = m_.tok_embd;
     float * e = b_mixed_;
     q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
         const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-        q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
+        emb32(E, dt[r], e0, e + (size_t) r * D + e0);
     });
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
@@ -2770,24 +2997,77 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     });
     float * res = m_res_;
     mm(q_, L.eh_proj, cat, R * hc, res, (size_t) D, q8);
+    MT(0);
     hc_mix_b(R, res, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, b_mixed_, b_inj_);
     qsa_b(il, R, pos0, b_mixed_, b_out_);
     hc_combine_b(R, res, b_out_, b_inj_);
+    MT(1);
     hc_mix_b(R, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, b_mixed_, b_inj_);
-    moe_b(il, R, b_mixed_, b_out_);
+    if (dcache_ && nld_ > il && fused_ && R <= FT) {
+        // a draft: the fused MoE (device-managed cache; CPU mode: the misses on the CPU) on the batch path's input
+        q_.memcpy(f_mixed_, b_mixed_, (size_t) R * D * sizeof(float));
+        quant_x(q_, f_mixed_, R * D, Q8{f_q_, f_qd_, f_qs_});
+        fused_moe(il, R, pos0, nullptr, [](const char *) {});
+        q_.memcpy(b_out_, f_out_, (size_t) R * D * sizeof(float));
+    } else {
+        moe_b(il, R, b_mixed_, b_out_);
+    }
     hc_combine_b(R, res, b_out_, b_inj_);
+    MT(2);
     if (nlog > 0) {
         hc_mix_b(nlog, res + (size_t) (R - nlog) * HD, L.head_norm, L.head_down, L.head_up, b_mixed_, nullptr);
-        mm(q_, m_.output, b_mixed_, nlog, b_logits_, (size_t) h.n_vocab, q8);
+        // the draft's head: the first Q4_DRAFT_VOCAB ids (default 98304: 99.8% of code and prose tokens) and the chat's
+        // special tokens, 40% of the full head's reads (a missing id only costs a rejected draft)
+        static const int dv = getenv("Q4_DRAFT_VOCAB") ? atoi(getenv("Q4_DRAFT_VOCAB")) : 98304;
+        const Wt & O = m_.output;
+        const int V = (int) h.n_vocab, sp0 = h.draft_special0 > 0 ? h.draft_special0 : V, nsp = V - sp0;
+        int nv = V;
+        if (dv > 0 && dv + nsp < V && O.ktype == Q6_KP && nlog == 1) {
+            auto sub = [&](int r0, int nr) {
+                Wt w = O;
+                w.p = O.p + (size_t) r0 * O.row_bytes;
+                w.aux = O.aux + (size_t) r0 * O.arb;
+                w.aux2 = O.aux2 + (size_t) r0 * O.arb2;
+                w.ne[1] = nr;
+                return w;
+            };
+            mm(q_, sub(0, dv), b_mixed_, 1, b_logits_, (size_t) V, q8);
+            if (nsp > 0) mm(q_, sub(sp0, nsp), b_mixed_, 1, b_logits_ + dv, (size_t) V, q8);
+            nv = dv + nsp;
+        } else {
+            mm(q_, O, b_mixed_, nlog, b_logits_, (size_t) h.n_vocab, q8);
+        }
+        MT(3);
         // the argmax on the GPU (drafts are greedy): only the token ids cross to the host
         if (!m_am_) {
             m_am_ = sycl::malloc_device<int32_t>(16, q_);
             m_am_h_ = sycl::malloc_host<int32_t>(16, q_);
+            m_mar_ = sycl::malloc_device<float>(16, q_);
+            m_mar_h_ = sycl::malloc_host<float>(16, q_);
             allocs_.push_back(m_am_);
             allocs_.push_back(m_am_h_);
+            allocs_.push_back(m_mar_);
+            allocs_.push_back(m_mar_h_);
         }
-        k_argmax(q_, nlog, b_logits_, h.n_vocab, m_am_);
-        q_.memcpy(m_am_h_, m_am_, (size_t) nlog * sizeof(int32_t)).wait();
+        if (out_margin) {
+            k_argmax_margin(q_, nlog, b_logits_, nv, m_am_, m_mar_);
+            q_.memcpy(m_am_h_, m_am_, (size_t) nlog * sizeof(int32_t));
+            q_.memcpy(m_mar_h_, m_mar_, (size_t) nlog * sizeof(float));
+            q_.wait();
+        } else {
+            k_argmax(q_, nlog, b_logits_, nv, m_am_);  // (nv < V only with nlog == 1)
+            q_.memcpy(m_am_h_, m_am_, (size_t) nlog * sizeof(int32_t)).wait();
+        }
+        if (nv < V)
+            for (int i = 0; i < nlog; ++i)
+                if (m_am_h_[i] >= dv) m_am_h_[i] = sp0 + (m_am_h_[i] - dv);
+        if (out_margin) *out_margin = m_mar_h_[nlog - 1];
+        MT(4);
+    }
+    if (mp && ++mn % 64 == 0) {
+        std::fprintf(stderr, "mtp draft (R=%d last): input %.0f us, attention %.0f, moe %.0f, head %.0f, argmax %.0f\n", R, macc[0] / 64,
+                     macc[1] / 64, macc[2] / 64, macc[3] / 64, macc[4] / 64);
+        for (double & v : macc) v = 0;
     }
 }
 
@@ -2809,6 +3089,97 @@ int32_t Engine::step_argmax(int32_t tok, int pos) {
         since_refresh_ = 0;
     }
     return f_am_host_[0];
+}
+
+void Engine::ensure_sampler() {
+    if (smp_lse_) return;
+    auto al = [&](size_t bytes) {
+        void * p = sycl::malloc_device(bytes, q_);
+        if (!p) throw std::runtime_error("qwen4 sampler: device allocation failed");
+        allocs_.push_back(p);
+        return p;
+    };
+    smp_lse_ = (float *) al(16 * sizeof(float));
+    smp_tv_ = (float *) al(256 * sizeof(float));
+    smp_ti_ = (int32_t *) al(256 * sizeof(int32_t));
+    smp_io_ = (int32_t *) al(4 * sizeof(int32_t));  // [0] row, [1] token
+}
+
+int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed) {
+    static const bool fast = fused_on();
+    const int V = m_.hp.n_vocab;
+    if (!fast || hook) {  // the host: the same Gumbel-max sample
+        const auto & l = step(tok, pos);
+        float bv = -INFINITY;
+        int bi = 0;
+        for (int i = 0; i < V; ++i) {
+            const float v = l[i] / temp - std::log(std::max(-std::log1p(-sample_rng_u(seed, 0, (uint32_t) i)), 1e-30f));
+            if (v > bv) bv = v, bi = i;
+        }
+        return bi;
+    }
+    if (pos != (int) toks_.size()) throw std::runtime_error("qwen4 engine: positions must follow each other from 0");
+    if (pos >= n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
+    if (!fused_) fused_alloc();
+    ensure_sampler();
+    toks_.push_back(tok);
+    fforward(1, pos, false);
+    if (++since_refresh_ >= 16) {
+        refresh_cache(false);
+        since_refresh_ = 0;
+    }
+    q_.fill(smp_io_, (int32_t) 0, 1);
+    sample_gumbel(q_, f_logits_, V, 1, nullptr, smp_io_, 1.0f / temp, seed, smp_tv_, smp_ti_, smp_io_ + 1);
+    int32_t t = 0;
+    q_.memcpy(&t, smp_io_ + 1, sizeof(int32_t)).wait();
+    return t;
+}
+
+std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) {
+    static const bool fast = fused_on() && !getenv("Q4_OLD_VERIFY");
+    const int n = (int) toks.size();
+    const int V = m_.hp.n_vocab;
+    const float inv_t = 1.0f / temp;
+    if (!(fast && !hook && n <= FT)) {  // the host: the same rule on the copied logits
+        const auto & vl = verify(toks, pos0);
+        auto lse = [&](int r) {
+            const float * l = vl.data() + (size_t) r * V;
+            double m = -1e30, su = 0;
+            for (int i = 0; i < V; ++i) m = std::max(m, (double) l[i] * inv_t);
+            for (int i = 0; i < V; ++i) su += std::exp(l[i] * inv_t - m);
+            return m + std::log(su);
+        };
+        int a = n - 1;
+        for (int i = 0; i + 1 < n; ++i)
+            if (!(sample_rng_u(seed, (uint32_t) i, 0xFFFFFFFFu) < std::exp(vl[(size_t) i * V + toks[i + 1]] * inv_t - lse(i)))) {
+                a = i;
+                break;
+            }
+        const int excl = a + 1 < n ? toks[a + 1] : -1;
+        float bv = -INFINITY;
+        int bi = 0;
+        for (int i = 0; i < V; ++i) {
+            if (i == excl) continue;
+            const float v = vl[(size_t) a * V + i] * inv_t - std::log(std::max(-std::log1p(-sample_rng_u(seed, (uint32_t) a, (uint32_t) i)), 1e-30f));
+            if (v > bv) bv = v, bi = i;
+        }
+        return {a, bi};
+    }
+    ensure_sampler();
+    verify_logits_ = false;  // the logits stay on the device (f_logits_ [n][V]); f_tok_ holds the pass's tokens
+    try {
+        verify(toks, pos0);
+    } catch (...) {
+        verify_logits_ = true;
+        throw;
+    }
+    verify_logits_ = true;
+    sample_lse(q_, f_logits_, V, n, inv_t, smp_lse_);
+    sample_accept(q_, f_logits_, V, n, f_tok_, smp_lse_, inv_t, seed, smp_io_);
+    sample_gumbel(q_, f_logits_, V, n, f_tok_, smp_io_, inv_t, seed, smp_tv_, smp_ti_, smp_io_ + 1);
+    int32_t r[2];
+    q_.memcpy(r, smp_io_, sizeof(r)).wait();
+    return {r[0], r[1]};
 }
 
 std::vector<int32_t> Engine::verify_argmax(const std::vector<int32_t> & toks, int pos0) {
@@ -2845,6 +3216,7 @@ const std::vector<float> & Engine::verify(const std::vector<int32_t> & toks, int
             if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: verify must continue at the end of the sequence");
             if (pos0 + n > n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
             if (!fused_) fused_alloc();
+            if (getenv("Q4_FTEST")) ftest();
             toks_.insert(toks_.end(), toks.begin(), toks.end());
             fforward(n, pos0, verify_logits_);
             if (verify_logits_) logits_host_ = f_logits_host_;
@@ -2893,8 +3265,9 @@ static int32_t argmax_row(const float * v, size_t n) {
     return (int32_t) b;
 }
 
-std::vector<int32_t> Engine::draft(int32_t y, int pos, int k) {
+std::vector<int32_t> Engine::draft(int32_t y, int pos, int k, float * out_margin) {
     const Hp & h = m_.hp;
+    if (out_margin) *out_margin = -INFINITY;
     const size_t HD = (size_t) h.hc * h.n_embd;
     std::vector<int32_t> out;
     if (k <= 0) return out;
@@ -2912,7 +3285,7 @@ std::vector<int32_t> Engine::draft(int32_t y, int pos, int k) {
         hin = pending_h_;
     }
     const int R = (int) rows.size();
-    mtp_b(R, pos - (R - 1), rows.data(), hin, 1);
+    mtp_b(R, pos - (R - 1), rows.data(), hin, 1, out_margin);
     catch_n_ = 0;
     int32_t d = m_am_h_[0];
     out.push_back(d);
@@ -2973,7 +3346,8 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
     });
     tm.tick(1);
     const uint8_t ** pg = r_ptr_, ** pu = r_ptr_ + 128, ** pd = r_ptr_ + 256;
-    static const bool host_route = getenv("Q4_HOST_ROUTE") != nullptr;
+    static const bool host_route_env = getenv("Q4_HOST_ROUTE") != nullptr;
+    const bool host_route = host_route_env && L.host_exps;
     if (!host_route) {
         // on the GPU: each pair's expert from the hot-expert cache or straight from pinned host memory (zero-copy reads
         // are coalesced in the repacked layouts: ~11 GB/s, as fast as staging them by DMA); counts for the cache refresh
@@ -2984,9 +3358,11 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
         const uint8_t * cbase = cache_[il], * cbase2 = lend_ ? cache2_[il] : nullptr;
         const int s1 = S1_;
         const ExpertSizes es = esz_[il];
+        const bool forcehit = getenv("Q4_FORCEHIT") != nullptr;
         q_.parallel_for(sycl::range<1>((size_t) NP), [=](sycl::id<1> i) {
             const int e = ids[i];
-            const int sl = cm[e];
+            int sl = cbase || cbase2 ? cm[e] : -1;
+            if (forcehit && sl < 0 && (cbase || cbase2)) sl = 0;
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> a(cnt[e]);
             a.fetch_add(1u);
             if (sl >= 0) {
@@ -3235,6 +3611,31 @@ void Engine::ple_rows(int pos0, int T, std::vector<float> & out) const {
     const int nh = (h.ple_ngram - 1) * h.ple_heads_per_ngram, E = nh * h.ple_dim;
     out.resize((size_t) T * E);
     const q::BlockShape bs = q::shape(m_.ple_type);
+    // every row's page requested first (asynchronous reads), so rows not in the page cache load side by side
+    static const bool adv = !getenv("Q4_PLE_NOADV");
+    if (adv && T <= 64) {
+        for (int t = 0; t < T; ++t) {
+            const int pos = pos0 + t;
+            int64_t ctx[4];
+            ctx[0] = toks_[pos];
+            bool cut = false;
+            for (int s = 1; s < h.ple_ngram; ++s) {
+                const int64_t tk = cut || pos - s < 0 ? -1 : toks_[pos - s];
+                cut = cut || tk < 0 || tk == h.ple_eos;
+                ctx[s] = cut ? h.ple_eos : tk;
+            }
+            for (int n = 2; n <= h.ple_ngram; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * h.ple_mult[0];
+                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * h.ple_mult[j];
+                for (int g = 0; g < h.ple_heads_per_ngram; ++g) {
+                    const int hi = (n - 2) * h.ple_heads_per_ngram + g;
+                    const uintptr_t rp = (uintptr_t) (m_.ple_table + (mixed % h.ple_vocab[hi] + h.ple_off[hi]) * m_.ple_row_bytes);
+                    const uintptr_t a = rp & ~(uintptr_t) 4095, b = (rp + m_.ple_row_bytes + 4095) & ~(uintptr_t) 4095;
+                    madvise((void *) a, b - a, MADV_WILLNEED);
+                }
+            }
+        }
+    }
     auto work = [&](int t) {
         const int pos = pos0 + t;
         int64_t ctx[4];
@@ -3769,6 +4170,8 @@ void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) 
     });
 }
 
+void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
+
 void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
@@ -3810,8 +4213,30 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     const int nv_last = (pos0 + T) / P;
     sel_on_ = nv_last > topb && !getenv("Q4_DENSE");
     if (!sel_on_) return;
+    static const bool ip = getenv("Q4_IDXPROF") != nullptr;  // where the selection's time goes (waits between stages)
+    static double iacc[4] = {};
+    static int icn = 0;
+    auto it0 = std::chrono::steady_clock::now();
+    auto IT = [&](int k) {
+        if (!ip) return;
+        q_.wait();
+        const auto t = std::chrono::steady_clock::now();
+        iacc[k] += std::chrono::duration<double, std::micro>(t - it0).count();
+        it0 = t;
+        if (k == 3 && ++icn % 352 == 0) {
+            std::fprintf(stderr, "index step (T=%d, %d blocks): query %.0f us, scores %.0f, select %.0f\n", T, (pos0 + T) / P, iacc[0] / 352,
+                         iacc[1] / 352, iacc[3] / 352);
+            for (double & v : iacc) v = 0;
+        }
+    };
+    IT(2);
     float * qi = iq_;
-    mm(q_, L.idx_q, x, T, qi, (size_t) NI * ID, q8);
+    static const bool oldq = getenv("Q4_OLD_IDXQ") != nullptr;
+    if (T <= FT && !oldq && (L.idx_q.ktype == q::BF16 || L.idx_q.ktype == q::F16 || L.idx_q.ktype == q::F32)) {
+        fmvf_one(q_, L.idx_q, qi, NI * ID, h.n_embd, T, x, h.n_embd);  // the fused matrix-vector kernel (decode, checks)
+    } else {
+        mm(q_, L.idx_q, x, T, qi, (size_t) NI * ID, q8);
+    }
     const float * qn = L.idx_q_norm.f32();
     q_.parallel_for(sycl::nd_range<1>((size_t) T * NI * ID, ID), [=](sycl::nd_item<1> it) {
         const int g = (int) it.get_group(0), l = (int) it.get_local_id(0), t = g / NI;
@@ -3829,6 +4254,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
             o[l + RD / 2] = x0 * sn + x1 * c;
         }
     });
+    IT(0);
     const int nbmax = nv_last;
     const float isq = 1.0f / sycl::sqrt((float) ID);
     int32_t * sel = sel_, * seln = sel_n_;
@@ -3866,6 +4292,40 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
             }
         } else
 #endif
+        if (ID == 128 && NI == 4 && !getenv("Q4_OLD_IDXSC")) {
+            // a sub-group per block: lane l holds dims 8 l .. 8 l + 7 (coalesced block reads), the 4 heads' products
+            // summed across the sub-group (a work-item per block read its 512 bytes alone: ~4x slower)
+            const size_t nsg = (size_t) std::min(nbmax, 4096);
+            q_.parallel_for(sycl::nd_range<1>((nsg + 15) / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = it.get_sub_group();
+                const int lane = (int) sg.get_local_id()[0];
+                const int sgi = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]), nsgt = (int) (it.get_group_range(0) * 16);
+                for (int tq = 0; tq < nq; ++tq) {
+                    const int t = g0 + tq, nv = (pos0 + t + 1) / P;
+                    sycl::float4 qa[4], qb[4];
+                    for (int hh = 0; hh < 4; ++hh) {
+                        const sycl::float4 * qv = (const sycl::float4 *) (qi + ((size_t) t * NI + hh) * ID + 8 * lane);
+                        qa[hh] = qv[0];
+                        qb[hh] = qv[1];
+                    }
+                    for (int b = sgi; b < nbmax; b += nsgt) {
+                        float sv = -INFINITY;
+                        if (b < nv) {
+                            const sycl::float4 * kv = (const sycl::float4 *) (kp + (size_t) b * ID + 8 * lane);
+                            const sycl::float4 ka = kv[0], kb = kv[1];
+                            sv = 0.0f;
+                            for (int hh = 0; hh < 4; ++hh) {
+                                const sycl::float4 pa = qa[hh] * ka, pb = qb[hh] * kb;
+                                const float d = sycl::reduce_over_group(sg, pa[0] + pa[1] + pa[2] + pa[3] + pb[0] + pb[1] + pb[2] + pb[3], sycl::plus<float>());
+                                sv += sycl::fmax(d, 0.0f);
+                            }
+                            sv *= isq;
+                        }
+                        if (lane == 0) sc[(size_t) tq * nbmax + b] = sv;
+                    }
+                }
+            });
+        } else
         q_.parallel_for(sycl::range<2>((size_t) nq, (size_t) nbmax), [=](sycl::item<2> it) {
             const int tq = (int) it[0], b = (int) it[1], t = g0 + tq;
             const int nv = (pos0 + t + 1) / P;
@@ -3883,8 +4343,12 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
             }
             sc[(size_t) tq * nbmax + b] = s;
         });
+        IT(1);
         // per query: the top `topb` blocks (threshold by bisection on the float bits; scores >= 0), then the tail
-        constexpr int SW = 1024;
+        static const int SWs = getenv("Q4_IDX_SW") ? atoi(getenv("Q4_IDX_SW")) : 1024;  // work-group size of the selection
+        const int SW = SWs;
+        static const bool regs_s = !getenv("Q4_IDX_NOREG");
+        const bool regs = regs_s;
         q_.submit([&](sycl::handler & cgh) {
             sycl::local_accessor<int, 1> ctr(2, cgh);
             cgh.parallel_for(sycl::nd_range<1>((size_t) nq * SW, SW), [=](sycl::nd_item<1> it) {
@@ -3895,7 +4359,26 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                 int32_t * out = sel + (size_t) t * SEL_MAX;
                 const int take = sycl::min(nv, topb);
                 uint32_t thr = 0;
-                if (nv > topb) {
+                if (nv > topb && nv <= 32 * SW && regs) {
+                    // the same search with this thread's scores in registers (up to 32 a thread: ~131k context at 1024)
+                    uint32_t u[32];
+#pragma unroll
+                    for (int k = 0; k < 32; ++k) {
+                        const int b = l + k * SW;
+                        u[k] = b < nv && s[b] >= 0.0f ? sycl::bit_cast<uint32_t>(s[b]) : 0u;
+                    }
+                    uint32_t lo = 0, hi = 0x7F800000u;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + (hi - lo + 1) / 2;
+                        int c = 0;
+#pragma unroll
+                        for (int k = 0; k < 32; ++k) c += u[k] >= mid;
+                        c = sycl::reduce_over_group(grp, c, sycl::plus<int>());
+                        if (c >= topb) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    thr = lo;
+                } else if (nv > topb) {
                     uint32_t lo = 0, hi = 0x7F800000u;  // count(s >= lo) >= topb holds for lo = 0
                     while (lo < hi) {
                         const uint32_t mid = lo + (hi - lo + 1) / 2;
@@ -3937,6 +4420,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
             });
         });
     }
+    IT(3);
 }
 
 void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
@@ -4502,6 +4986,8 @@ template <uint32_t F> void fmv_v(sycl::queue & q, const FSegs & S, int cols, int
             ev4 = ev4 && S.s[i].rows % 4 == 0;
         }
         if (S.total > 65536 && ev4) return fmv_t<F, 4, 1>(q, S, cols, T, xq, xd, xs);
+        if constexpr (F == Q6_KP)
+            if (ev4 && cols == 2048 && S.total <= 65536) return fmv_t<F, 4, 2>(q, S, cols, T, xq, xd, xs);
         if (!ev2) return fmv_t<F, 1, 2>(q, S, cols, T, xq, xd, xs);
         if (cols >= 4096) return fmv_t<F, 2, 4>(q, S, cols, T, xq, xd, xs);
         return fmv_t<F, 2, 2>(q, S, cols, T, xq, xd, xs);
@@ -4715,6 +5201,13 @@ inline void quant32x8(const sycl::sub_group & sg, const float (&v)[8], int8_t * 
 }
 
 }  // namespace
+
+void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx) {
+    FSegs s;
+    s.add(w, y, ldy);
+    fmvf(q, w.ktype, s, cols, T, x, ldx);
+}
+
 }  // namespace ink::qwen4
 
 namespace ink::qwen4 {
@@ -4771,10 +5264,13 @@ void k_hcpre(sycl::queue & q, int T, float * res, const float * out, const float
 // quantizes the whole [T][8192] input into local memory (a work-item per 32-value block), writes its share of rout /
 // xn (work-item l in work-group l % groups), then 2 down rows a sub-group, 4 sub-groups a row pair (rout: a different
 // buffer than rin, other work-groups still read rin; null: no combine, the residual stays in rin)
+#ifndef HCPD_NR
+#define HCPD_NR 2  // rows a sub-group (264 rows: 33 work-groups; 1 and 4 measured slower or the same)
+#endif
 template <int NT>
 void k_hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float * out, const float * inj, int inj_stride, const float * w,
             float * xn, const Wt & down, float * lo, int ldlo, float alpha, float eps) {
-    constexpr int D = 2048, HD = 8192, NBK = HD / 32, KS = 4, NR = 2, RPG = 16 / KS * NR;
+    constexpr int D = 2048, HD = 8192, NBK = HD / 32, KS = 4, NR = HCPD_NR, RPG = 16 / KS * NR;
     const int rows = (int) down.ne[1];
     const int groups = (rows + RPG - 1) / RPG;
     if (down.ktype != q::Q8_0R || down.ne[0] != HD || rows % NR) throw std::runtime_error("qwen4 fused: hc down format");
@@ -5718,8 +6214,24 @@ struct DCache {
                                       // admitted this step (its slot is pg / pu / pd), else null
     uint8_t * cache2 = nullptr;       // slots [S1, S): the lendable region
     int S1 = 1 << 30;
+    uint32_t * stat = nullptr;        // Q4_KPROF: [0] distinct experts used, [1] misses (device counters)
+    // CPU mode (CpuMoe): the batch's missing experts are computed by the CPU, not read over PCIe. cpuj (pinned host):
+    // [0] count n, [1 + j] expert j, floats at [1 + CPUJ_MAX + j * FT + t] its weight for token t; the activations
+    // xq / xd / xs (T tokens, D values) copied to cxq / cxd / cxs. The cache admits the misses as usual, filled later
+    // (k_fill on the second queue) from the per-layer job list in jobs.
+    int32_t * cpuj = nullptr;
+    const float * xf = nullptr;  // the experts' input [T][D]
+    float * cxf = nullptr;       // its host copy
+    int D = 0;
+    int defer = 0;       // CPU mode: the CPU computes every miss; the admitted ones are copied in afterwards (copy engine)
+    int nadm = 1 << 20;  // CPU mode: the most misses a pass admits (read over PCIe by the GPU, cached); the rest the CPU computes
+    int seq = 0;  // written to cpuj[CPUJ_INTS] (system scope) once the list and activations are in host memory
+    int forcehit = 0;                 // timing experiments only (Q4_DC_FORCEHIT, wrong output): expert m read from slot m % S
     uint8_t * slot(int sl) const { return sl < S1 ? cache + (size_t) sl * total : cache2 + (size_t) (sl - S1) * total; }
 };
+
+constexpr int CPUJ_MAX = 32;  // FT * NUF: the most distinct experts a pass can miss
+constexpr int CPUJ_INTS = 1 + CPUJ_MAX + CPUJ_MAX * FT;
 
 // per token: softmax, top 8 (renormalised), the shared expert's gate; then the cache: decayed scores, every selected
 // expert not cached admitted into the slot of the lowest-scored expert this batch does not use (copy jobs for
@@ -5877,11 +6389,11 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
     if (e == 0) S.nj[0] = 0;
     sycl::group_barrier(grp);
     const auto sg = it.get_sub_group();
-    if (sg.get_group_id()[0] == 0) {
-        // one sub-group: lane l holds experts 16 l .. 16 l + 15; softmax, then the top 8 by 8 rounds of a sub-group
-        // argmax (ties: the lower index, as the iterated argmax), weights renormalised over the 8 in that order
+    if ((int) sg.get_group_id()[0] < T) {
+        // a sub-group per token: lane l holds experts 16 l .. 16 l + 15; softmax, then the top 8 by 8 rounds of a
+        // sub-group argmax (ties: the lower index, as the iterated argmax), weights renormalised over the 8 in that order
         const int lane = (int) sg.get_local_id()[0];
-        for (int t = 0; t < T; ++t) {
+        for (int t = (int) sg.get_group_id()[0]; t == (int) sg.get_group_id()[0]; ++t) {
             float pv[16];
             float mx = -INFINITY;
 #pragma unroll
@@ -5934,7 +6446,8 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
                 wts[t * NUF + lane] = w / tot;
                 if (U.uw) S.wsel[t * NUF + lane] = w / tot;
                 S.sid[t * NUF + lane] = id;
-                S.used[id] += 1;  // distinct within a token; tokens in turn (the same lane each time)
+                sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space> au(S.used[id]);
+                au.fetch_add(1);  // distinct within a token; tokens side by side
             }
             if (lane == 0) sgate[t] = 1.0f / (1.0f + sycl::exp(-ld((size_t) t * LGS + NE)));
         }
@@ -5946,13 +6459,25 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
     C.score[e] = sc;
     S.scs[e] = sc;
     sycl::group_barrier(grp);
+    bool missd = false;
     {
         // admissions in one pass: the k-th missing expert (index order) into the slot of the k-th lowest key (empty
         // slots first, then the lowest scores; slots holding an expert this batch uses are not candidates)
-        const bool miss = S.used[e] > 0 && S.cm[e] < 0;
-        const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
+        const bool miss = S.used[e] > 0 && S.cm[e] < 0 && !C.forcehit;
+        missd = miss;
         const int nmiss = sycl::reduce_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-        if (miss) S.ml[mi] = e;
+        if (C.cpuj) {  // CPU mode: the misses by score, highest first (the cache admits the first nadm)
+            if (miss) {
+                int mr = 0;
+                const float sc = S.scs[e];
+                for (int j = 0; j < 256; ++j) mr += S.used[j] > 0 && S.cm[j] < 0 && (S.scs[j] > sc || (S.scs[j] == sc && j < e));
+                S.ml[mr] = e;
+            }
+        } else {
+            const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
+            if (miss) S.ml[mi] = e;
+        }
+        const int nadm = C.cpuj ? sycl::min(nmiss, C.nadm) : nmiss;
         float key = INFINITY;
         if (e < C.S) {
             const int old = S.se[e];
@@ -5961,13 +6486,13 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         S.p[e] = key;
         const int ncand = sycl::reduce_over_group(grp, key < INFINITY ? 1 : 0, sycl::plus<int>());
         sycl::group_barrier(grp);
-        if (nmiss > 0 && key < INFINITY) {  // nmiss uniform
+        if (nadm > 0 && key < INFINITY) {  // nadm uniform
             int rk = 0;
             for (int j = 0; j < C.S; ++j) {
                 const float kj = S.p[j];
                 rk += kj < key || (kj == key && j < e);
             }
-            if (rk < nmiss) {
+            if (rk < nadm) {
                 const int m = S.ml[rk], old = S.se[e];
                 if (old >= 0) S.cm[old] = -1;  // distinct slots hold distinct experts, none of them missing
                 S.se[e] = m;
@@ -5977,20 +6502,41 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
                 C.jobs[2 + 2 * rk] = e;
             }
         }
-        if (e == 0) S.nj[0] = sycl::min(nmiss, ncand);
+        if (e == 0) S.nj[0] = sycl::min(nadm, ncand);
+        if (C.stat) {
+            const int nused = sycl::reduce_over_group(grp, S.used[e] > 0 ? 1 : 0, sycl::plus<int>());
+            if (e == 0) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> a0(C.stat[0]), a1(C.stat[1]);
+                a0.fetch_add((uint32_t) nused);
+                a1.fetch_add((uint32_t) nmiss);
+            }
+        }
         sycl::group_barrier(grp);
     }
     C.cmap[e] = S.cm[e];
     if (e < C.S) C.slote[e] = S.se[e];
     if (e == 0) C.jobs[0] = S.nj[0];
     int nu = T * NUF;
-    if (U.uw) {  // the distinct experts in index order
-        const int f = S.used[e] > 0 ? 1 : 0;
+    if (U.uw) {  // the distinct experts in index order (CPU mode: the cached ones; the missing ones to the CPU's list)
+        const bool cpu = C.cpuj != nullptr;
+        const int fc = cpu && S.used[e] > 0 && missd && (C.defer || S.cm[e] < 0) ? 1 : 0;  // missing (and not read in by the GPU)
+        const int f = S.used[e] > 0 && !fc ? 1 : 0;
         const int pos = sycl::exclusive_scan_over_group(grp, f, sycl::plus<int>());
         nu = sycl::reduce_over_group(grp, f, sycl::plus<int>());
         if (f) {
             S.upos[e] = pos;
             S.ul[pos] = e;
+        }
+        float * cw = cpu ? (float *) (C.cpuj + 1 + CPUJ_MAX) : nullptr;
+        if (cpu) {
+            const int posc = sycl::exclusive_scan_over_group(grp, fc, sycl::plus<int>());
+            const int nc = sycl::reduce_over_group(grp, fc, sycl::plus<int>());
+            if (fc) {
+                S.upos[e] = -1 - posc;
+                C.cpuj[1 + posc] = e;
+            }
+            if (e < CPUJ_MAX * FT) cw[e] = 0.0f;
+            if (e == 0) C.cpuj[0] = nc;
         }
         if (e < FT * NUF * FT / 2) {
             U.uw[2 * e] = 0.0f;
@@ -5998,10 +6544,22 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         }
         if (e == 0) U.nu[0] = nu;
         sycl::group_barrier(grp);
-        if (e < T * NUF) U.uw[S.upos[S.sid[e]] * FT + e / NUF] = S.wsel[e];
+        if (e < T * NUF) {
+            const int up = S.upos[S.sid[e]];
+            if (up >= 0) U.uw[up * FT + e / NUF] = S.wsel[e];
+            else cw[(-1 - up) * FT + e / NUF] = S.wsel[e];
+        }
+        if (cpu) {  // the sequence number the host spins on (the activations went to host memory at the kernel's start)
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            sycl::group_barrier(grp);
+            if (e == 0) {
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> a(C.cpuj[CPUJ_INTS]);
+                a.store(C.seq);
+            }
+        }
     }
     if (e < nu) {
-        const int m = U.uw ? S.ul[e] : S.sid[e], sl = S.cm[m];
+        const int m = U.uw ? S.ul[e] : S.sid[e], sl = C.forcehit ? m % C.S : S.cm[m];
         bool fresh = false;
         if (sl >= 0) {
             const uint8_t * g = C.slot(sl);
@@ -6022,25 +6580,39 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
 // router (256 expert rows F32 + the shared expert's gate row, 4 sub-groups a row) and, in the last work-group to
 // finish, the top-k / cache selection of topk_body
 template <int NT>
-void k_router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids, float * wts,
+sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids, float * wts,
                    const uint8_t ** pg, const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache C, uint32_t * counter,
                    const UOut U = UOut{}) {
-    constexpr int NE = 256, KS = 4, RPG = 16 / KS, ROWS = NE + 1, GROUPS = (ROWS + RPG - 1) / RPG;
+    constexpr int NE = 256, KS = 4, RPG = 16 / KS;
+    constexpr int ROWS = NE + 1, GROUPS = (ROWS + RPG - 1) / RPG;
     const uint8_t * wp = gi.p, * sp = gsh.p;
     const size_t rb = gi.row_bytes;
     const int cols = (int) gi.ne[0];
     if (gi.ktype != q::F32 || gsh.ktype != q::F32 || gi.ne[1] != NE) throw std::runtime_error("qwen4 fused: router format");
     static const bool cohs = getenv("Q4_PLAIN_LG") == nullptr;
     const bool coh = cohs;
-    q.submit([&](sycl::handler & cgh) {
+    return q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(16 * NT, cgh), p(NE, cgh), scs(NE, cgh);
         sycl::local_accessor<int, 1> cm(NE, cgh), se(NE, cgh), used(NE, cgh), prot(NE, cgh), sid(FT * NUF, cgh), nj(1, cgh), last(1, cgh);
         sycl::local_accessor<float, 1> wsel(FT * NUF, cgh);
         sycl::local_accessor<int, 1> upos(NE, cgh), ul(FT * NUF, cgh), ml(FT * NUF, cgh);
+        sycl::local_accessor<sycl::float4, 1> xs4(NT * 2048 / 4, cgh);  // the tokens' input, read once a work-group
         cgh.parallel_for(sycl::nd_range<1>((size_t) GROUPS * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
             const int sgid = (int) sg.get_group_id()[0], rl = sgid / KS, ks = sgid % KS, lane = (int) sg.get_local_id()[0];
             const int r = (int) it.get_group(0) * RPG + rl;
+            const bool slx = cols == 2048;
+            if (slx) {
+                for (int i = (int) it.get_local_id(0); i < T * 512; i += 256)
+                    xs4[i] = *(const sycl::float4 *) (x + (size_t) (i / 512) * ldx + (i % 512) * 4);
+                sycl::group_barrier(it.get_group());
+            }
+            if (C.cpuj && it.get_group(0) == 0) {  // CPU mode: the activations into pinned host memory, early (the writes
+                                                   // cross PCIe while the router runs; the tail's fence then finds them done)
+                const int nx = T * C.D / 4;
+                for (int i = (int) it.get_local_id(0); i < nx; i += 256) ((sycl::float4 *) C.cxf)[i] = ((const sycl::float4 *) C.xf)[i];
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            }
             float acc[NT] = {};
             if (r < ROWS) {
                 const uint8_t * row = r < NE ? wp + (size_t) r * rb : sp;
@@ -6049,7 +6621,7 @@ void k_router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & 
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
                         if (NT == 1 || t < T) {
-                            const sycl::float4 xv = *(const sycl::float4 *) (x + (size_t) t * ldx + c);
+                            const sycl::float4 xv = slx ? xs4[t * 512 + c / 4] : *(const sycl::float4 *) (x + (size_t) t * ldx + c);
                             acc[t] += w[0] * xv[0] + w[1] * xv[1] + w[2] * xv[2] + w[3] * xv[3];
                         }
                 }
@@ -6096,12 +6668,24 @@ inline void exp_copy_rows(const uint8_t * src, uint8_t * dst, int r0, int nr, in
         off[0] = 0, str[0] = nb * 8, off[1] = (size_t) rows_e * nb * 8, str[1] = nb * 4, off[2] = (size_t) rows_e * nb * 12, str[2] = nsb * 14, np = 3;
     } else if constexpr (F == IQ4_XSR) {
         off[0] = 0, str[0] = nb * 16, off[1] = (size_t) rows_e * nb * 16, str[1] = nsb * 8, np = 2;
+    } else if constexpr (F == Q4_KE) {
+        off[0] = 0, str[0] = nb * 16, off[1] = (size_t) rows_e * nb * 16, str[1] = nsb * 16, np = 2;
+    } else if constexpr (F == Q5_KE) {
+        off[0] = 0, str[0] = nb * 16, off[1] = (size_t) rows_e * nb * 16, str[1] = nb * 4, off[2] = (size_t) rows_e * nb * 20, str[2] = nsb * 16, np = 3;
+    } else if constexpr (F == Q6_KE) {
+        off[0] = 0, str[0] = nsb * 128, off[1] = (size_t) rows_e * nsb * 128, str[1] = nsb * 64, off[2] = (size_t) rows_e * nsb * 192, str[2] = nsb * 18, np = 3;
     }
     for (int k = 0; k < np; ++k) {
-        const size_t o = off[k] + (size_t) r0 * str[k], n = (size_t) nr * str[k] / 4;
-        const uint32_t * s4 = (const uint32_t *) (src + o);
-        uint32_t * d4 = (uint32_t *) (dst + o);
-        for (size_t i = l; i < n; i += nwi) d4[i] = s4[i];
+        const size_t o = off[k] + (size_t) r0 * str[k], nbytes = (size_t) nr * str[k];
+        if ((o | nbytes) % 16 == 0) {  // 16-byte reads (host memory over PCIe: 4-byte reads ran at ~8 GB/s)
+            const sycl::uint4 * s16 = (const sycl::uint4 *) (src + o);
+            sycl::uint4 * d16 = (sycl::uint4 *) (dst + o);
+            for (size_t i = l; i < nbytes / 16; i += nwi) d16[i] = s16[i];
+        } else {
+            const uint32_t * s4 = (const uint32_t *) (src + o);
+            uint32_t * d4 = (uint32_t *) (dst + o);
+            for (size_t i = l; i < nbytes / 4; i += nwi) d4[i] = s4[i];
+        }
     }
 }
 
@@ -6228,48 +6812,67 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
             if (!shared && u >= nu) return;  // uniform
             Cb cb{nullptr, nullptr};
             if (!shared) {
-                if (csrc[3 * u]) {  // admitted this step: this work-group's gate / up rows into the slot
+                const bool cp = csrc[3 * u] != nullptr;  // uniform: u is the work-group's
+                if (cp) {  // admitted this step: this work-group's gate / up rows into the slot
                     exp_copy_rows<F>(csrc[3 * u], (uint8_t *) pg[u], rbk * 32, 32, FF, D, l, 256, rb);
                     exp_copy_rows<F>(csrc[3 * u + 1], (uint8_t *) pu[u], rbk * 32, 32, FF, D, l, 256, rb);
                 }
                 cb = stage_cb<F>(it, &gcb[0]);
-                if constexpr (!cbk) sycl::group_barrier(it.get_group());
+                if constexpr (!cbk) {
+                    if (cp) sycl::group_barrier(it.get_group());  // the copies before the reads (none in CPU mode)
+                }
             }
             const auto sg = it.get_sub_group();
             const int lane = (int) sg.get_local_id()[0], sgid = (int) sg.get_group_id()[0];
-            for (int e = 0; e < 2; ++e) {
-                const int rl = sgid * 2 + e, r = rbk * 32 + rl;
-                float ag[NT] = {}, au[NT] = {};
-                auto run = [&](auto ftag, const RowRef & rg_, const RowRef & ru, const Cb & c) {
+            {
+                // the sub-group's 2 rows side by side (their loads in flight together)
+                const int r0 = rbk * 32 + sgid * 2;
+                float ag[2][NT] = {}, au[2][NT] = {};
+                auto run = [&](auto ftag, const RowRef (&rg_)[2], const RowRef (&ru)[2], const Cb & c) {
                     constexpr uint32_t FX = decltype(ftag)::value;
                     for (int ib = lane; ib < nb; ib += SG) {
-                        const BlkW bg = load_blk<FX>(rg_, ib, c);
-                        const BlkW bu = load_blk<FX>(ru, ib, c);
+                        BlkW bg[2], bu[2];
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) {
+                            bg[e] = load_blk<FX>(rg_[e], ib, c);
+                            bu[e] = load_blk<FX>(ru[e], ib, c);
+                        }
 #pragma unroll
                         for (int t = 0; t < NT; ++t)
                             if (NT == 1 || t < T) {
                                 const int8_t * xqt = xq + (size_t) t * D + 32 * ib;
                                 const float xdb = xd[t * nb + ib], xsb = xs[t * nb + ib];
-                                ag[t] += blk_dot(bg, xqt, xdb, xsb);
-                                au[t] += blk_dot(bu, xqt, xdb, xsb);
+#pragma unroll
+                                for (int e = 0; e < 2; ++e) {
+                                    ag[e][t] += blk_dot(bg[e], xqt, xdb, xsb);
+                                    au[e][t] += blk_dot(bu[e], xqt, xdb, xsb);
+                                }
                             }
                     }
                 };
                 if (shared) {
-                    const RowRef rg_{wg.p + (size_t) r * wg.row_bytes, wg.aux ? wg.aux + (size_t) r * wg.arb : nullptr,
-                                     wg.aux2 ? wg.aux2 + (size_t) r * wg.arb2 : nullptr};
-                    const RowRef ru{wu.p + (size_t) r * wu.row_bytes, wu.aux ? wu.aux + (size_t) r * wu.arb : nullptr,
-                                    wu.aux2 ? wu.aux2 + (size_t) r * wu.arb2 : nullptr};
+                    RowRef rg_[2], ru[2];
+                    for (int e = 0; e < 2; ++e) {
+                        const int r = r0 + e;
+                        rg_[e] = {wg.p + (size_t) r * wg.row_bytes, wg.aux ? wg.aux + (size_t) r * wg.arb : nullptr,
+                                  wg.aux2 ? wg.aux2 + (size_t) r * wg.arb2 : nullptr};
+                        ru[e] = {wu.p + (size_t) r * wu.row_bytes, wu.aux ? wu.aux + (size_t) r * wu.arb : nullptr,
+                                 wu.aux2 ? wu.aux2 + (size_t) r * wu.arb2 : nullptr};
+                    }
                     run(std::integral_constant<uint32_t, FS>{}, rg_, ru, Cb{nullptr, nullptr});
                 } else {
-                    run(std::integral_constant<uint32_t, F>{}, exp_row<F>(pg[u], r, FF, D, rb), exp_row<F>(pu[u], r, FF, D, rb), cb);
+                    const RowRef rg_[2] = {exp_row<F>(pg[u], r0, FF, D, rb), exp_row<F>(pg[u], r0 + 1, FF, D, rb)};
+                    const RowRef ru[2] = {exp_row<F>(pu[u], r0, FF, D, rb), exp_row<F>(pu[u], r0 + 1, FF, D, rb)};
+                    run(std::integral_constant<uint32_t, F>{}, rg_, ru, cb);
                 }
 #pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    const float g = sycl::reduce_over_group(sg, ag[t], sycl::plus<float>());
-                    const float v = sycl::reduce_over_group(sg, au[t], sycl::plus<float>());
-                    if (lane == 0) sa[t * 32 + rl] = g / (1.0f + sycl::exp(-g)) * v;
-                }
+                for (int e = 0; e < 2; ++e)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const float g = sycl::reduce_over_group(sg, ag[e][t], sycl::plus<float>());
+                        const float v = sycl::reduce_over_group(sg, au[e][t], sycl::plus<float>());
+                        if (lane == 0) sa[t * 32 + sgid * 2 + e] = g / (1.0f + sycl::exp(-g)) * v;
+                    }
             }
             sycl::group_barrier(it.get_group());
             if (sgid < T) {  // sub-group t quantizes token t's 32 rows
@@ -6739,6 +7342,31 @@ void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out) {
     });
 }
 
+// greedy argmax plus the top1-top2 logit margin of each row (draft confidence for speculative gating)
+void k_argmax_margin(sycl::queue & q, int T, const float * lg, int V, int32_t * out, float * out_margin) {
+    q.parallel_for(sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) {
+        const int t = (int) it.get_group(0), l = (int) it.get_local_id(0);
+        const float * v = lg + (size_t) t * V;
+        float bv = -INFINITY;
+        int bi = 0;
+        for (int i = l; i < V; i += 1024)
+            if (v[i] > bv) {
+                bv = v[i];
+                bi = i;
+            }
+        const float m = sycl::reduce_over_group(it.get_group(), bv, sycl::maximum<float>());
+        const int idx = sycl::reduce_over_group(it.get_group(), bv == m ? bi : 1 << 30, sycl::minimum<int>());
+        float sv = -INFINITY;
+        for (int i = l; i < V; i += 1024)
+            if (i != idx && v[i] > sv) sv = v[i];
+        const float s = sycl::reduce_over_group(it.get_group(), sv, sycl::maximum<float>());
+        if (l == 0) {
+            out[t] = idx;
+            out_margin[t] = m - s;
+        }
+    });
+}
+
 }  // namespace
 }  // namespace ink::qwen4
 
@@ -6893,13 +7521,15 @@ void Engine::fused_alloc() {
     f_logits_ = dev((size_t) FT * h.n_vocab);
     cq2_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
     dcache_ = slots_ >= 16 && !getenv("Q4_HOSTCACHE");  // a batch's misses beyond the free slots read host memory
+    // the MTP block's experts device-managed too (its drafts then take the fused MoE): Q4_MTP_HOSTCACHE=1 keeps the host's
+    nld_ = h.n_layer + (h.has_mtp && !getenv("Q4_MTP_HOSTCACHE") ? 1 : 0);
     if (dcache_) {
-        for (int il = 0; il < h.n_layer; ++il)
+        for (int il = 0; il < nld_; ++il)
             if ((esz_[il].g | esz_[il].u | esz_[il].d) % 16) dcache_ = false;
     }
     if (dcache_) {
-        slote_dev_ = devi((size_t) h.n_layer * slots_);
-        score_dev_ = dev((size_t) h.n_layer * h.n_expert);
+        slote_dev_ = devi((size_t) nld_ * slots_);
+        score_dev_ = dev((size_t) nld_ * h.n_expert);
         jobs_dev_ = devi(1 + 2 * FT * NUF);
         f_csrc_ = sycl::malloc_device<const uint8_t *>(3 * FT * NUF, q_);
         allocs_.push_back(f_csrc_);
@@ -6907,6 +7537,27 @@ void Engine::fused_alloc() {
         q_.fill(f_ctr_, 0, 1);
         q_.fill(jobs_dev_, 0, 1);
         push_cache();
+        const Layer & L0 = m_.layers[0];
+        bool cpu_ok = !getenv("Q4_NO_CPU") && CpuMoe::supports(L0.gate_exps.ktype, L0.down_exps.ktype);
+        for (int il = 0; il < nld_ && cpu_ok; ++il)
+            cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
+                     CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
+        if (cpu_ok) {
+            cpu_ = std::make_shared<CpuMoe>();
+            cpuj_host_ = sycl::malloc_host<int32_t>(CPUJ_INTS + 16, q_);
+            cpuj_host_[CPUJ_INTS] = 0;
+            cxf_host_ = sycl::malloc_host<float>((size_t) FT * D, q_);
+            cy_host_ = sycl::malloc_host<float>((size_t) FT * D, q_);
+            allocs_.insert(allocs_.end(), {(void *) cpuj_host_, (void *) cxf_host_, (void *) cy_host_});
+            jobsl_dev_ = sycl::malloc_host<int32_t>((size_t) nld_ * (1 + 2 * FT * NUF), q_);  // pinned: the host copies
+            allocs_.push_back(jobsl_dev_);
+            std::fill(jobsl_dev_, jobsl_dev_ + (size_t) nld_ * (1 + 2 * FT * NUF), 0);
+            fq_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
+
+            fill_ev_.resize(nld_);
+            fill_pend_.assign(nld_, 0);
+            std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
+        }
     }
     f_miss_ = devi(2);
     q_.fill(f_miss_, 0, 2);
@@ -6947,6 +7598,7 @@ void Engine::fill_layer(int il, int T) {
              hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, 0.0f, jobs_dev_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
     C.S1 = S1_;
+    if (!cache_[il]) C.S = 0;
     k_fill(q_, C, T, kprof ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
 }
 
@@ -7011,11 +7663,22 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
             g->cur.reset();
             G = g;
         }
+        int next_router = 0;  // CPU mode: the layer whose router the next segment runs
         for (size_t i = 0; i < G->segs.size(); ++i) {
+            if (cpu_) {
+                if (next_router < h.n_layer && fill_pend_[next_router]) {  // its slots admitted last pass are filled
+                    q_.ext_oneapi_submit_barrier({fill_ev_[next_router]});
+                    fill_pend_[next_router] = 0;
+                }
+                cpuj_host_[CPUJ_INTS] = 0;
+            }
             q_.ext_oneapi_graph(*G->segs[i]);
             if (i < G->split_il.size()) {
                 const int op = G->split_il[i];
-                if (op >= 1000) fill_layer(op - 1000, T);  // the expert copies: measured slower inside a graph
+                if (op >= 2000) {
+                    cpu_host(op - 2000, T, op - 2000 + 1, nullptr);
+                    next_router = op - 2000 + 1;
+                } else if (op >= 1000) fill_layer(op - 1000, T);  // the expert copies: measured slower inside a graph
                 else index_step(op, T, pos0, f_mixed_, false);
             }
         }
@@ -7025,8 +7688,251 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     if (copy_logits) f_logits_host_.assign(f_lhost_, f_lhost_ + (size_t) T * h.n_vocab);
 }
 
+// CPU mode, the host's part of layer il's MoE: wait for the router's flag (seq), compute the missing experts, queue
+// the kernel that adds them, and the admitted experts' copies into their slots
+void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
+    const Hp & h = m_.hp;
+    const Layer & L = m_.layers[il];
+    const ExpertSizes & es = esz_[il];
+    const int D = h.n_embd, FF = h.n_ff_exp;
+    static const bool cprof = getenv("Q4_CPU_PROF") != nullptr;
+    static double tw = 0, tc = 0, nexp = 0;
+    static int np = 0;
+    const auto c0 = std::chrono::steady_clock::now();
+    {  // spin on the sequence number (an event wait takes tens of us to return); a full wait if it never comes
+        std::atomic_ref<int32_t> sq(cpuj_host_[CPUJ_INTS]);
+        int spins = 0;
+        while (sq.load(std::memory_order_acquire) != seq && ++spins < 4000000) _mm_pause();
+        if (spins >= 4000000) {
+            if (rev) const_cast<sycl::event *>(rev)->wait();
+            else q_.wait();
+            static bool once = false;
+            if (!once) std::fprintf(stderr, "qwen4: the CPU flag did not arrive, waiting for the GPU\n");
+            once = true;
+        }
+    }
+    const auto c1 = std::chrono::steady_clock::now();
+    static const bool cskip = getenv("Q4_CPU_SKIP") != nullptr;  // timing experiment only (wrong output): the handoff alone
+    const int nc = cskip ? 0 : cpuj_host_[0];
+    if (nc > 0) {
+        const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p, es.g, es.u, es.d, D, FF};
+        cpu_->run(CL, nc, cpuj_host_ + 1, (const float *) (cpuj_host_ + 1 + CPUJ_MAX), FT, T, cxf_host_, cy_host_);
+        const float * cy = cy_host_;
+        float * o = f_out_;
+        q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+    }
+    if (cprof) {
+        const auto c2 = std::chrono::steady_clock::now();
+        tw += std::chrono::duration<double, std::micro>(c1 - c0).count();
+        tc += std::chrono::duration<double, std::micro>(c2 - c1).count();
+        nexp += nc;
+        if (++np % (40 * 32) == 0) {
+            std::fprintf(stderr, "cpu moe a layer (T=%d): wait %.1f us, compute %.1f us, %.2f experts\n", T, tw / 1280, tc / 1280, nexp / 1280);
+            tw = tc = nexp = 0;
+        }
+    }
+    const int32_t * jb = jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF);
+    static const int defer = getenv("Q4_DEFER") ? atoi(getenv("Q4_DEFER")) : 1;
+    if (defer && jb[0] > 0) {  // the admitted experts into their slots on the copy engine
+        sycl::event ev;
+        for (int j = 0; j < jb[0]; ++j) {
+            const int m = jb[1 + 2 * j], v = jb[2 + 2 * j];
+            uint8_t * dst = slot_ptr(il, v);
+            fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.g, es.g);
+            fq_->memcpy(dst + es.g, L.up_exps.p + (size_t) m * es.u, es.u);
+            ev = fq_->memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) m * es.d, es.d);
+        }
+        fill_ev_[il] = ev;
+        fill_pend_[il] = 1;
+    }
+}
+
+// the fused MoE of layer il for T tokens: router + top-k (+ the device-managed cache), the experts' gate-up and down
+// with the shared expert's, the CPU's part in CPU mode. Input f_mixed_ (and its int8 copy f_q_ / f_qd_ / f_qs_), output
+// f_out_. The trunk layers' and (CPU mode) the MTP block's.
+void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK) {
+    const Hp & h = m_.hp;
+    const Layer & L = m_.layers[il];
+    const int D = h.n_embd;
+    static const bool kprof = getenv("Q4_KPROF") != nullptr;
+    int8_t * xq = f_q_;
+    float * xd = f_qd_, * xs = f_qs_;
+    const ExpertSizes & es = esz_[il];
+    static const float decay = getenv("Q4_DECAY") ? (float) atof(getenv("Q4_DECAY")) : 0.97f;
+    DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
+             hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_, f_csrc_};
+    C.cache2 = lend_ ? cache2_[il] : nullptr;
+    C.S1 = S1_;
+    if (!cache_[il]) C.S = 0;
+    static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
+    C.forcehit = forcehit;
+    if (kprof && !rec) C.stat = (uint32_t *) f_miss_;
+    const bool cpum = cpu_ && !forcehit && L.host_exps;  // CpuMoe dereferences the pointers: never device addresses
+    if (cpum) {
+        C.cpuj = cpuj_host_;
+        C.xf = f_mixed_;
+        C.cxf = cxf_host_;
+        C.D = D;
+        C.seq = rec ? il + 1 : ++cpu_seq_;  // a graph replays its values: the host clears the flag before each segment
+        static const int na1 = getenv("Q4_ADMIT") ? atoi(getenv("Q4_ADMIT")) : 1;  // per token (rounded up)
+        static const double nat = getenv("Q4_ADMIT_T") ? atof(getenv("Q4_ADMIT_T")) : 0.0;  // per extra token
+        C.nadm = (int) std::ceil(na1 + nat * (T - 1));
+        static const int defer = getenv("Q4_DEFER") ? atoi(getenv("Q4_DEFER")) : 1;
+        C.defer = defer;
+        if (defer) {
+            C.jobs = jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF);
+            if (fill_pend_[il] && !rec) {  // the slots this layer admitted last pass are filled (graphs: at replay)
+                MK("moe pre");
+                q_.ext_oneapi_submit_barrier({fill_ev_[il]});
+                fill_pend_[il] = 0;
+                MK("moe fillwait");
+            }
+        }
+    }
+    const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
+    uint32_t * ctr = (uint32_t *) f_ctr_;
+    static const bool uq = !getenv("Q4_NO_UNIQ");  // each distinct expert of the batch decoded once
+    const UOut U = uq ? UOut{f_uw_, f_nu_} : UOut{};
+    sycl::event rev;
+    if (T == 1) rev = k_router_topk<1>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
+    else if (T == 2) rev = k_router_topk<2>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
+    else if (T <= 4) rev = k_router_topk<4>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
+    else rev = k_router_topk<FT>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
+    MK("moe router");
+
+    {  // Q4_ROUTE_LOG: the routed experts of each token and layer (developer aid; syncs every layer)
+        // format: pos layer id0..id7 T pass_id (all tokens of one fused_moe call share pass_id)
+        static FILE * rlog = getenv("Q4_ROUTE_LOG") ? std::fopen(getenv("Q4_ROUTE_LOG"), "ab") : nullptr;
+        static long rpass = 0;
+        if (rlog && !rec) {
+            int32_t ids[FT * NUF];
+            q_.memcpy(ids, f_ids_, (size_t) T * NUF * sizeof(int32_t)).wait();
+            const long pid = rpass++;
+            for (int t = 0; t < T; ++t) {
+                std::fprintf(rlog, "%d %d", pos0 + t, il);
+                for (int k = 0; k < NUF; ++k) std::fprintf(rlog, " %d", ids[t * NUF + k]);
+                std::fprintf(rlog, " %d %ld\n", T, pid);
+            }
+            if (il + 1 == h.n_layer) std::fflush(rlog);
+        }
+    }
+    dcache_dirty_ = true;
+    const int FF = h.n_ff_exp;
+    if (uq) {
+        auto gu5 = [&](auto ftag, auto stag) {
+            constexpr uint32_t F = decltype(ftag)::value, FS = decltype(stag)::value;
+            auto go = [&](auto nt) {
+                k_fgu5<F, FS, decltype(nt)::value>(q_, T, FF, D, pg, pu, pd, f_csrc_, f_nu_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp,
+                                                   xq, xd, xs, f_aq_, f_ad_, f_as_, f_sq_, f_sd_, f_ss_);
+            };
+            if (T == 1) go(std::integral_constant<int, 1>{});
+            else if (T == 2) go(std::integral_constant<int, 2>{});
+            else if (T <= 4) go(std::integral_constant<int, 4>{});
+            else go(std::integral_constant<int, FT>{});
+        };
+        auto gu5_s = [&](auto ftag) {
+            if (L.gate_shexp.ktype == q::Q5_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q5_KR>{});
+            else if (L.gate_shexp.ktype == q::Q4_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q4_KR>{});
+            else if (L.gate_shexp.ktype == q::Q8_0R) gu5(ftag, std::integral_constant<uint32_t, q::Q8_0R>{});
+            else throw std::runtime_error("qwen4 fused: shared expert format");
+        };
+        switch (L.gate_exps.ktype) {
+            case IQ3_XXSR: gu5_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
+            case IQ3_SR: gu5_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
+            case IQ4_XSR: gu5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
+            case q::Q4_K: gu5_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
+            case q::Q5_K: gu5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+            case Q4_KE: gu5_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
+            case Q5_KE: gu5_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
+            default: throw std::runtime_error("qwen4 fused: expert gate format");
+        }
+        MK("moe gu");
+        auto dn5 = [&](auto dtag, auto stag) {
+            constexpr uint32_t FD = decltype(dtag)::value, FS = decltype(stag)::value;
+            auto go = [&](auto nt) {
+                k_fdown5<FD, FS, decltype(nt)::value>(q_, T, D, FF, pd, f_nu_, f_uw_, L.down_exps.row_bytes, f_aq_, f_ad_, f_as_, L.down_shexp,
+                                                      f_sq_, f_sd_, f_ss_, f_sg_, f_out_);
+            };
+            if (T == 1) go(std::integral_constant<int, 1>{});
+            else if (T == 2) go(std::integral_constant<int, 2>{});
+            else if (T <= 4) go(std::integral_constant<int, 4>{});
+            else go(std::integral_constant<int, FT>{});
+        };
+        auto dn5_s = [&](auto dtag) {
+            if (L.down_shexp.ktype == q::Q5_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
+            else if (L.down_shexp.ktype == q::Q4_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
+            else if (L.down_shexp.ktype == q::Q8_0R) dn5(dtag, std::integral_constant<uint32_t, q::Q8_0R>{});
+            else throw std::runtime_error("qwen4 fused: shared down format");
+        };
+        switch (L.down_exps.ktype) {
+            case IQ3_SR: dn5_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
+            case IQ4_XSR: dn5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
+            case IQ3_XXSR: dn5_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
+            case q::Q5_K: dn5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+            case q::Q6_K: dn5_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+            case Q4_KE: dn5_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
+            case Q5_KE: dn5_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
+            case Q6_KE: dn5_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
+            default: throw std::runtime_error("qwen4 fused: expert down format");
+        }
+        if (cpum) {
+            // the missing experts on the CPU while the GPU runs the cached ones, added to the output by a kernel
+            // the host queues when they are done (a kernel cannot wait for the host: host memory writes are not
+            // seen while it runs, and a copy into device memory on another queue did not arrive in time)
+            if (rec) rec->cut(2000 + il);  // the host's part between graph segments
+            else cpu_host(il, T, C.seq, &rev);
+            MK("moe cpu");
+        }
+    } else {
+    auto gu = [&](auto ftag, auto stag) {
+        constexpr uint32_t F = decltype(ftag)::value, FS = decltype(stag)::value;
+        static const bool hr = getenv("Q4_HOSTREAD") != nullptr, cbx = getenv("Q4_CBX") != nullptr;
+        if (cbx) k_fgu4<F, FS, false, true>(q_, T, FF, D, pg, pu, pd, f_csrc_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_,
+                      f_sq_, f_sd_, f_ss_);
+        else if (hr) k_fgu4<F, FS, true>(q_, T, FF, D, pg, pu, pd, f_csrc_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_,
+                      f_sq_, f_sd_, f_ss_);
+        else k_fgu4<F, FS>(q_, T, FF, D, pg, pu, pd, f_csrc_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_,
+                      f_sq_, f_sd_, f_ss_);
+    };
+    auto gu_s = [&](auto ftag) {
+        if (L.gate_shexp.ktype == q::Q5_KR) gu(ftag, std::integral_constant<uint32_t, q::Q5_KR>{});
+        else if (L.gate_shexp.ktype == q::Q4_KR) gu(ftag, std::integral_constant<uint32_t, q::Q4_KR>{});
+        else throw std::runtime_error("qwen4 fused: shared expert format");
+    };
+    switch (L.gate_exps.ktype) {
+        case IQ3_XXSR: gu_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
+        case IQ3_SR: gu_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
+        case IQ4_XSR: gu_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
+        default: throw std::runtime_error("qwen4 fused: expert gate format");
+    }
+    MK("moe gu");
+    auto dn = [&](auto dtag, auto stag) {
+        constexpr uint32_t FD = decltype(dtag)::value, FS = decltype(stag)::value;
+        static const bool cbx = getenv("Q4_CBX") != nullptr;  // signed codebook in local memory: measured slower
+        if (cbx) k_fdown<FD, FS, true>(q_, T, D, FF, pd, L.down_exps.row_bytes, f_wts_, f_aq_, f_ad_, f_as_, L.down_shexp, f_sq_, f_sd_, f_ss_,
+                        f_sg_, f_out_);
+        else k_fdown<FD, FS>(q_, T, D, FF, pd, L.down_exps.row_bytes, f_wts_, f_aq_, f_ad_, f_as_, L.down_shexp, f_sq_, f_sd_, f_ss_,
+                        f_sg_, f_out_);
+    };
+    auto dn_s = [&](auto dtag) {
+        if (L.down_shexp.ktype == q::Q5_KR) dn(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
+        else if (L.down_shexp.ktype == q::Q4_KR) dn(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
+        else throw std::runtime_error("qwen4 fused: shared down format");
+    };
+    switch (L.down_exps.ktype) {
+        case IQ3_SR: dn_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
+        case IQ4_XSR: dn_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
+        case IQ3_XXSR: dn_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
+        default: throw std::runtime_error("qwen4 fused: expert down format");
+    }
+    }
+}
+
 void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
+    std::future<void> ple_fut;
+    static const bool ple_async = !getenv("Q4_PLE_SYNC");
+    if (!rec && ple_async && cpu_) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head
@@ -7060,13 +7966,12 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     // embedding -> the 4 streams
     {
         const int32_t * dt = f_tok_;
-        const uint8_t * ep = m_.tok_embd.p;
-        const size_t erb = m_.tok_embd.row_bytes;
+        const Wt E = m_.tok_embd;
         float * r = f_res_;
         q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
             float v[32];
-            q::decode32(q::IQ4_NL, ep + (size_t) dt[tt] * erb + (e0 / 32) * 18, 0, v);
+            emb32(E, dt[tt], e0, v);
             for (int j = 0; j < 32; ++j)
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
@@ -7096,7 +8001,10 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     for (int il = 0; il < h.n_layer; ++il) {
         const Layer & L = m_.layers[il];
         if (il == h.ple_layer && !sk_ple) {
-            if (!rec) fple_rows(pos0, T);  // while the GPU runs the layers before (a graph: before its replay)
+            if (!rec) {  // started on a helper thread with the pass (the host is busy with layer 0's CPU experts by now)
+                if (ple_fut.valid()) ple_fut.get();
+                else fple_rows(pos0, T);
+            }
             q_.memcpy(f_emb_, f_emb_host_, (size_t) T * D * sizeof(float));
             if (add_out) {  // combine the previous block first (the n-gram gate reads the residual)
                 k_hcpre(q_, T, rc, add_out, add_inj, 264, L.hc_attn_norm.f32(), f_xn_, xq, xd, xs, eps);
@@ -7142,12 +8050,22 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             FSegs s1, s2;
             s1.add(L.qkv_gate, f_qkvz_, QW);
             static const bool mrg = !getenv("Q4_NO_BAMERGE");
-            if (mrg && L.qkv_gate.ktype == q::Q5_KR && L.beta_alpha.ktype == q::Q8_0R && QW % 16 == 0) {
-                // one launch: qkvz rows (Q5_KR) then the 64 beta / alpha rows (Q8_0R); 16 rows a work-group
+            const bool qkv_kp = L.qkv_gate.ktype == Q6_KP;
+            const bool qkv_kr = L.qkv_gate.ktype == q::Q5_KR;
+            if (mrg && (qkv_kr || qkv_kp) && L.beta_alpha.ktype == q::Q8_0R && QW % (qkv_kp ? 32 : 16) == 0) {
+                // one launch: qkvz rows (Q5_KR / Q6_KP) then the 64 beta / alpha rows (Q8_0R)
                 s1.add(L.beta_alpha, f_ba_, 64);
-                if (T == 1) k_fmv4<q::Q5_KR, 1, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
-                else if (T == 2) k_fmv4<q::Q5_KR, 2, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
-                else k_fmv4<q::Q5_KR, FT, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                if (qkv_kp) {
+                    // 32 rows a work-group (NR=4, KS=2); Q6_KP qkvz + Q8_0R beta/alpha
+                    if (T == 1) k_fmv4<Q6_KP, 1, 4, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                    else if (T == 2) k_fmv4<Q6_KP, 2, 4, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                    else k_fmv4<Q6_KP, FT, 4, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                } else {
+                    // 16 rows a work-group (NR=2, KS=2)
+                    if (T == 1) k_fmv4<q::Q5_KR, 1, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                    else if (T == 2) k_fmv4<q::Q5_KR, 2, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                    else k_fmv4<q::Q5_KR, FT, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                }
                 MK("dn qkvz");
             } else {
                 s2.add(L.beta_alpha, f_ba_, 64);
@@ -7190,6 +8108,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             // the selection (list mode) once past top_k / pool blocks: host-driven, outside a recorded graph
             if (!rec) index_step(il, T, pos0, f_mixed_, false);
             else if (sel) rec->cut(il);
+            MK("qsa index");
             const int32_t * sl = sel ? sel_ : nullptr;
             static const bool oldatt = getenv("Q4_OLD_FATTN") != nullptr;
             if (oldatt && kv_bits_ == 16)
@@ -7217,118 +8136,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         // MoE: router (+ the shared expert's gate), top 8 with weight pointers, gate-up-act, down summed with the shared
         static const bool moe3 = !getenv("Q4_MOE2");  // router + top-k one launch, expert copies inside the gate-up kernel
         if (!sk_moe && dcache_ && moe3) {
-            const ExpertSizes & es = esz_[il];
-            static const float decay = getenv("Q4_DECAY") ? (float) atof(getenv("Q4_DECAY")) : 0.97f;
-            DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
-                     hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_, f_csrc_};
-            C.cache2 = lend_ ? cache2_[il] : nullptr;
-            C.S1 = S1_;
-            const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
-            uint32_t * ctr = (uint32_t *) f_ctr_;
-            static const bool uq = !getenv("Q4_NO_UNIQ");  // each distinct expert of the batch decoded once
-            const UOut U = uq ? UOut{f_uw_, f_nu_} : UOut{};
-            if (T == 1) k_router_topk<1>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-            else if (T == 2) k_router_topk<2>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-            else if (T <= 4) k_router_topk<4>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-            else k_router_topk<FT>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-            MK("moe router");
-            dcache_dirty_ = true;
-            const int FF = h.n_ff_exp;
-            if (uq) {
-                auto gu5 = [&](auto ftag, auto stag) {
-                    constexpr uint32_t F = decltype(ftag)::value, FS = decltype(stag)::value;
-                    auto go = [&](auto nt) {
-                        k_fgu5<F, FS, decltype(nt)::value>(q_, T, FF, D, pg, pu, pd, f_csrc_, f_nu_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp,
-                                                           xq, xd, xs, f_aq_, f_ad_, f_as_, f_sq_, f_sd_, f_ss_);
-                    };
-                    if (T == 1) go(std::integral_constant<int, 1>{});
-                    else if (T == 2) go(std::integral_constant<int, 2>{});
-                    else if (T <= 4) go(std::integral_constant<int, 4>{});
-                    else go(std::integral_constant<int, FT>{});
-                };
-                auto gu5_s = [&](auto ftag) {
-                    if (L.gate_shexp.ktype == q::Q5_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q5_KR>{});
-                    else if (L.gate_shexp.ktype == q::Q4_KR) gu5(ftag, std::integral_constant<uint32_t, q::Q4_KR>{});
-                    else if (L.gate_shexp.ktype == q::Q8_0R) gu5(ftag, std::integral_constant<uint32_t, q::Q8_0R>{});
-                    else throw std::runtime_error("qwen4 fused: shared expert format");
-                };
-                switch (L.gate_exps.ktype) {
-                    case IQ3_XXSR: gu5_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
-                    case IQ3_SR: gu5_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
-                    case IQ4_XSR: gu5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
-                    case q::Q4_K: gu5_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
-                    case q::Q5_K: gu5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
-                    default: throw std::runtime_error("qwen4 fused: expert gate format");
-                }
-                MK("moe gu");
-                auto dn5 = [&](auto dtag, auto stag) {
-                    constexpr uint32_t FD = decltype(dtag)::value, FS = decltype(stag)::value;
-                    auto go = [&](auto nt) {
-                        k_fdown5<FD, FS, decltype(nt)::value>(q_, T, D, FF, pd, f_nu_, f_uw_, L.down_exps.row_bytes, f_aq_, f_ad_, f_as_, L.down_shexp,
-                                                              f_sq_, f_sd_, f_ss_, f_sg_, f_out_);
-                    };
-                    if (T == 1) go(std::integral_constant<int, 1>{});
-                    else if (T == 2) go(std::integral_constant<int, 2>{});
-                    else if (T <= 4) go(std::integral_constant<int, 4>{});
-                    else go(std::integral_constant<int, FT>{});
-                };
-                auto dn5_s = [&](auto dtag) {
-                    if (L.down_shexp.ktype == q::Q5_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
-                    else if (L.down_shexp.ktype == q::Q4_KR) dn5(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
-                    else if (L.down_shexp.ktype == q::Q8_0R) dn5(dtag, std::integral_constant<uint32_t, q::Q8_0R>{});
-                    else throw std::runtime_error("qwen4 fused: shared down format");
-                };
-                switch (L.down_exps.ktype) {
-                    case IQ3_SR: dn5_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
-                    case IQ4_XSR: dn5_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
-                    case IQ3_XXSR: dn5_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
-                    case q::Q5_K: dn5_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
-                    case q::Q6_K: dn5_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
-                    default: throw std::runtime_error("qwen4 fused: expert down format");
-                }
-            } else {
-            auto gu = [&](auto ftag, auto stag) {
-                constexpr uint32_t F = decltype(ftag)::value, FS = decltype(stag)::value;
-                static const bool hr = getenv("Q4_HOSTREAD") != nullptr, cbx = getenv("Q4_CBX") != nullptr;
-                if (cbx) k_fgu4<F, FS, false, true>(q_, T, FF, D, pg, pu, pd, f_csrc_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_,
-                              f_sq_, f_sd_, f_ss_);
-                else if (hr) k_fgu4<F, FS, true>(q_, T, FF, D, pg, pu, pd, f_csrc_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_,
-                              f_sq_, f_sd_, f_ss_);
-                else k_fgu4<F, FS>(q_, T, FF, D, pg, pu, pd, f_csrc_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_,
-                              f_sq_, f_sd_, f_ss_);
-            };
-            auto gu_s = [&](auto ftag) {
-                if (L.gate_shexp.ktype == q::Q5_KR) gu(ftag, std::integral_constant<uint32_t, q::Q5_KR>{});
-                else if (L.gate_shexp.ktype == q::Q4_KR) gu(ftag, std::integral_constant<uint32_t, q::Q4_KR>{});
-                else throw std::runtime_error("qwen4 fused: shared expert format");
-            };
-            switch (L.gate_exps.ktype) {
-                case IQ3_XXSR: gu_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
-                case IQ3_SR: gu_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
-                case IQ4_XSR: gu_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
-                default: throw std::runtime_error("qwen4 fused: expert gate format");
-            }
-            MK("moe gu");
-            auto dn = [&](auto dtag, auto stag) {
-                constexpr uint32_t FD = decltype(dtag)::value, FS = decltype(stag)::value;
-                static const bool cbx = getenv("Q4_CBX") != nullptr;  // signed codebook in local memory: measured slower
-                if (cbx) k_fdown<FD, FS, true>(q_, T, D, FF, pd, L.down_exps.row_bytes, f_wts_, f_aq_, f_ad_, f_as_, L.down_shexp, f_sq_, f_sd_, f_ss_,
-                                f_sg_, f_out_);
-                else k_fdown<FD, FS>(q_, T, D, FF, pd, L.down_exps.row_bytes, f_wts_, f_aq_, f_ad_, f_as_, L.down_shexp, f_sq_, f_sd_, f_ss_,
-                                f_sg_, f_out_);
-            };
-            auto dn_s = [&](auto dtag) {
-                if (L.down_shexp.ktype == q::Q5_KR) dn(dtag, std::integral_constant<uint32_t, q::Q5_KR>{});
-                else if (L.down_shexp.ktype == q::Q4_KR) dn(dtag, std::integral_constant<uint32_t, q::Q4_KR>{});
-                else throw std::runtime_error("qwen4 fused: shared down format");
-            };
-            switch (L.down_exps.ktype) {
-                case IQ3_SR: dn_s(std::integral_constant<uint32_t, IQ3_SR>{}); break;
-                case IQ4_XSR: dn_s(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
-                case IQ3_XXSR: dn_s(std::integral_constant<uint32_t, IQ3_XXSR>{}); break;
-                default: throw std::runtime_error("qwen4 fused: expert down format");
-            }
-            }
+            fused_moe(il, T, pos0, rec, MK);
         } else if (!sk_moe) {
             std::optional<sycl::event> down_ev;
             FSegs sr;
@@ -7348,6 +8156,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                          hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_};
                 C.cache2 = lend_ ? cache2_[il] : nullptr;
                 C.S1 = S1_;
+                if (!cache_[il]) C.S = 0;
                 k_ftopk2(q_, T, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C);
                 MK("moe topk");
                 static const bool split = getenv("Q4_FILL_SPLIT") != nullptr;  // measured: no gain
@@ -7390,6 +8199,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 case IQ4_XSR: gu(std::integral_constant<uint32_t, IQ4_XSR>{}); break;
                 case q::Q4_K: gu(std::integral_constant<uint32_t, q::Q4_K>{}); break;
                 case q::Q5_K: gu(std::integral_constant<uint32_t, q::Q5_K>{}); break;
+                case Q4_KE: gu(std::integral_constant<uint32_t, Q4_KE>{}); break;
+                case Q5_KE: gu(std::integral_constant<uint32_t, Q5_KE>{}); break;
                 default: throw std::runtime_error("qwen4 fused: expert gate format");
             }
             MK("moe gu");
@@ -7419,6 +8230,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 case q::Q4_K: dn_s(std::integral_constant<uint32_t, q::Q4_K>{}); break;
                 case q::Q5_K: dn_s(std::integral_constant<uint32_t, q::Q5_K>{}); break;
                 case q::Q6_K: dn_s(std::integral_constant<uint32_t, q::Q6_K>{}); break;
+                case Q4_KE: dn_s(std::integral_constant<uint32_t, Q4_KE>{}); break;
+                case Q5_KE: dn_s(std::integral_constant<uint32_t, Q5_KE>{}); break;
+                case Q6_KE: dn_s(std::integral_constant<uint32_t, Q6_KE>{}); break;
                 default: throw std::runtime_error("qwen4 fused: expert down format");
             }
         }
@@ -7458,8 +8272,10 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     if (rec) return;
     if (kprof) q_.wait();
     if (kprof && marks.size() > 1) {
-        static std::map<std::string, double> acc;
-        static int n = 0;
+        static std::map<int, std::map<std::string, double>> accs;  // per pass width T
+        static std::map<int, int> ns;
+        auto & acc = accs[T];
+        int & n = ns[T];
         uint64_t prev = marks[0].second.get_profiling_info<sycl::info::event_profiling::command_end>();
         for (size_t i = 1; i < marks.size(); ++i) {
             const uint64_t e = marks[i].second.get_profiling_info<sycl::info::event_profiling::command_end>();
@@ -7469,7 +8285,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         if (++n % 32 == 0) {
             double tot = 0;
             for (auto & [k, v] : acc) tot += v;
-            std::fprintf(stderr, "kprof per step (ms):");
+            std::fprintf(stderr, "kprof T=%d per pass (ms):", T);
             for (auto & [k, v] : acc) std::fprintf(stderr, " %s %.3f,", k.c_str(), v / 32);
             uint32_t mc[2];
             q_.memcpy(mc, f_miss_, sizeof mc).wait();

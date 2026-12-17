@@ -1,9 +1,20 @@
 #!/bin/bash
 # Start the ArcAngel server (OpenAI-compatible API in front of build/libinkling.so).
-# Settings come from ~/.config/arcangel/arcangel.env (written by install.sh). Extra arguments go to
-# inkling_server.py and override them, e.g. `run.sh --port 9000 --n-ctx 65536`.
+# Settings come from the custom ~/.config/arcangel/arcangel-extngram-lowram.env (falling back to
+# arcangel.env); ARCANGEL_CONFIG overrides the file. Extra arguments go to inkling_server.py and
+# override them, e.g. `run.sh --port 9000 --n-ctx 65536`.
 here=$(cd "$(dirname "$0")" && pwd)
-conf=${ARCANGEL_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/arcangel/arcangel.env}
+# This fork's custom profile is the default; ARCANGEL_CONFIG still overrides it.
+conf=${ARCANGEL_CONFIG:-}
+if [ -z "$conf" ]; then
+  confdir=${XDG_CONFIG_HOME:-$HOME/.config}/arcangel
+  if [ -f "$confdir/arcangel-extngram-lowram.env" ]; then
+    conf=$confdir/arcangel-extngram-lowram.env
+  else
+    conf=$confdir/arcangel.env
+  fi
+fi
+echo "run.sh: config $conf" >&2
 # shellcheck disable=SC1090
 [ -f "$conf" ] && . "$conf"
 
@@ -27,6 +38,8 @@ args=(--model "$model")
 [ -n "$ARCANGEL_CTX" ] && args+=(--n-ctx "$ARCANGEL_CTX")
 [ -n "$ARCANGEL_KV_BITS" ] && args+=(--kv-bits "$ARCANGEL_KV_BITS")
 [ -n "$ARCANGEL_CHUNK" ] && args+=(--chunk "$ARCANGEL_CHUNK")  # prompt chunk (default: automatic)
+# engine library: build/libinkling.so by default; ARCANGEL_LIB points the server at another build (e.g. build-jit)
+[ -n "$ARCANGEL_LIB" ] && args+=(--lib "$ARCANGEL_LIB")
 [ -n "$ARCANGEL_HOST" ] && args+=(--host "$ARCANGEL_HOST")
 [ -n "$ARCANGEL_PORT" ] && args+=(--port "$ARCANGEL_PORT")
 [ -n "$ARCANGEL_REASONING" ] && args+=(--reasoning-effort "$ARCANGEL_REASONING")
@@ -34,6 +47,14 @@ args=(--model "$model")
 # other text on a B580) or a DSpark draft GGUF path; ARCANGEL_SPEC_K guesses per step (default 3)
 if [ "$ARCANGEL_SPEC" = copy ]; then args+=(--spec-copy); elif [ -n "$ARCANGEL_SPEC" ]; then args+=(--spec-dspark "$ARCANGEL_SPEC"); fi
 [ -n "$ARCANGEL_SPEC_K" ] && args+=(--spec-draft-k "$ARCANGEL_SPEC_K")
+# external n-gram cache: the copy-drafting index persists across requests and restarts
+[ -n "$ARCANGEL_NGRAM_CACHE" ] && args+=(--ngram-cache "$ARCANGEL_NGRAM_CACHE")
+[ -n "$ARCANGEL_NGRAM_MAX_ENTRIES" ] && args+=(--ngram-max-entries "$ARCANGEL_NGRAM_MAX_ENTRIES")
+[ -n "$ARCANGEL_NGRAM_MIN_CONF" ] && args+=(--ngram-min-conf "$ARCANGEL_NGRAM_MIN_CONF")
+# these are read by the server from the environment (not flags): export the env-file values
+for v in ARCANGEL_NGRAM_SAVE_EVERY ARCANGEL_NGRAM_JOURNAL ARCANGEL_NGRAM_JOURNAL_MAX_MB ARCANGEL_NGRAM_DEBUG; do
+  [ -n "${!v}" ] && export "$v"
+done
 # the DFlash2 draft model (a folder with incoai/Inkling-2-Mini-DFlash2's config.json + model.safetensors), used with
 # copy drafting (copy matches first, DFlash2 otherwise). Unset: the installer's folder when it is there; "off": none.
 d2=${ARCANGEL_DFLASH2:-${XDG_DATA_HOME:-$HOME/.local/share}/arcangel/dflash2}
