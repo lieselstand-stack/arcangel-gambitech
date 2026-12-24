@@ -14,6 +14,13 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased
+
+- **Qwen4 UD-IQ3_XXS installer recipe.** `./install.sh --model qwen4 --setup iq3` (alias `iq3xxs`) selects
+  `UD-IQ3_XXS` from `unsloth/Qwen4-35B-A3B-GGUF`, or use an existing copy with `--model FILE` (the filename
+  `*IQ3_XXS*` selects the recipe). The engine already reads its IQ3_XXS / IQ3_S / IQ4_XS experts. The card contexts
+  and K/V bits follow the Q2 recipe for now; IQ3_XXS is not benchmarked or tested on a card yet.
+
 ## v1.3.0
 
 Released 2026-12-20.

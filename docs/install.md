@@ -32,7 +32,7 @@ kept unless you add `--models`).
 | Option | Effect |
 |---|---|
 | `--card ID`, `--setup vram\|offload`, `-y` | install without questions (`--list-cards` shows the IDs and recipes) |
-| `--model qwen4`, `--setup q2\|q4` | Qwen4-35B-A3B and its recipe |
+| `--model qwen4`, `--setup q2\|iq3\|q4` | Qwen4-35B-A3B and its recipe (`iq3` is UD-IQ3_XXS) |
 | `--setup dual` (Inkling), `--dual` (Qwen4) | **experimental**: the model split across two of the same card |
 | `--docker` / `--native` | choose how it runs |
 | `--model FILE` | use a GGUF you already have |
@@ -61,7 +61,8 @@ pick.
 - Q8_K_XL is not offered: its experts are the same NVFP4 as Q4_K_XL's in layers 0-19, and it only widens the
   dense layers and layers 20-23 (already Q8_0 in Q4_K_XL) to BF16. So the larger cards spend their memory on
   context instead.
-- Q3_K_XL, IQ3_XXS and IQ4_XS use weight formats the engine does not support yet (Q3_K, IQ3_S, IQ4_NL).
+- For Inkling 2 Mini, Q3_K_XL, IQ3_XXS and IQ4_XS use weight formats its engine does not support yet (Q3_K, IQ3_S,
+  IQ4_NL).
 - The B570's offload recipe keeps one more looped layer in RAM, to fit in 10 GB.
 
 </details>

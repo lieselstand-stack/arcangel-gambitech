@@ -65,7 +65,7 @@ KV: 10 QSA layers x 2 heads x 256 x (K + V): ~1 GB at 96k with 8 bits; DeltaNet 
 
 ## Install and recipes (2026-12-04)
 
-`./install.sh --model qwen4 [--card ID] [--setup q2|q4]` (`--model qwen4 --list-cards` shows the table). The recipes
+`./install.sh --model qwen4 [--card ID] [--setup q2|iq3|q4]` (`--model qwen4 --list-cards` shows the table). The recipes
 are in [cards-qwen4.tsv](../cards-qwen4.tsv) (card detection and chips still come from cards.tsv). The installer
 downloads both files of the quant from `unsloth/Qwen4-35B-A3B-GGUF/UD-<quant>/` (the second, the 11.5 GB n-gram table,
 is byte-identical across quants: an existing copy is reflinked or hard-linked instead), leaves `ARCANGEL_ASSETS`
@@ -73,8 +73,8 @@ unset (the server builds the tokenizer and template from the GGUF), turns DFlash
 Docker, builds the image from the checkout and sets `XDG_CACHE_HOME=/tmp` for the generated assets.
 
 Sizing: the fused path (decode, checks of up to 4 tokens) is the default (`Q4_FAST=0`: the per-op path). Every token
-of context costs VRAM taken from the hot-expert cache (52 MB a slot with Q2, 82 MB with Q4): K/V rows of the 11
-attention layers (including the MTP block) plus the pooled indexer keys, ~24.6 KB with f16 K/V, ~13.9 KB with 8-bit,
+of context costs VRAM taken from the hot-expert cache (52 MB a slot with Q2, 54.5 MB with IQ3_XXS, 82 MB with Q4):
+K/V rows of the 11 attention layers (including the MTP block) plus the pooled indexer keys, ~24.6 KB with f16 K/V, ~13.9 KB with 8-bit,
 ~8 KB with 4-bit (`--kv-bits`, `Q4_KV=16|8|4`; rows of 256 with a f16 scale per 32 values). B580 Q2 at 96k: 95 slots
 f16, 115 8-bit, 126 4-bit (measured; 126 at 32k f16). Through the server at 96k: f16 79.7 / 89.6 / 121.1 tok/s (short /
 code / edit), 8-bit 82.3 / 100.3 / 134.3; 32k f16 88.7 / 100.6 / 143.9. Attention costs the same in every format
@@ -85,6 +85,12 @@ The device-managed cache works from 16 slots (misses beyond the free slots read 
 
 UD-Q4_K_XL formats: experts Q4_K / Q5_K (gate, up), Q5_K / Q6_K (down), read raw from pinned memory; dense Q8_0
 (Q8_0R), shared expert Q8_0, MTP block Q5_K, head Q6_K (Q6_KP).
+
+UD-IQ3_XXS (`--setup iq3`, alias `iq3xxs`): experts use IQ3_XXS / IQ3_S / IQ4_XS tensors, which the engine reads from
+pinned memory and repacks for the GPU when a cached expert stays on the card; dense Q8_0 (Q8_0R). Its first shard is
+16.0 GiB (about 13.6 GiB of experts and 2.4 GiB of dense weights and embedding), and a hot-expert cache slot is
+54.5 MB. The second shard is the same 11.5 GB n-gram table as the other quants. The recipe uses the same context and
+K/V bits as Q2 on each card in cards-qwen4.tsv and is untested.
 
 Cache misses on the CPU: with K-quant experts (UD-Q4_K_XL) the CPU computes the experts a token misses in the card's
 cache (`Q4_NO_CPU=1` turns it off). With IQ experts (UD-Q2_K_XL's IQ3_XXS / IQ4_XS, UD-Q3_K_XL's IQ3_S / IQ4_XS) the

@@ -111,8 +111,8 @@ quant with more context instead. Two of the same card can split the model betwee
 
 A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
 and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
-cache on the card (the experts it misses computed by the CPU), so every card runs both recipes; ~118 tok/s new code
-on a B580.
+cache on the card (the experts it misses computed by the CPU), so every card runs the Q2, IQ3_XXS and Q4 recipes;
+~118 tok/s new code on a B580.
 
 <details>
 <summary><b>Performance and recipes</b></summary>
@@ -134,21 +134,22 @@ and 2); the Q2 column 2026-12-05 with the earlier depth script.
 
 llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
 that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).
-UD-Q3_K_XL is not an installer recipe yet; with `Q4_CPU_IQ=1` the CPU computes its misses too (`IQ3_S` / `IQ4_XS`): on one
-B580 with 32 GB single-channel DDR5 (Core Ultra 5 250K Plus, 96k context, 8-bit K/V, 104 of 256 experts cached, ~20 GB
+`--setup iq3` installs UD-IQ3_XXS (16.0 GiB first shard, 13.6 GiB of experts in RAM, 54.5 MB cache slots). It uses
+the same card contexts and K/V bits as Q2 and is untested. UD-Q3_K_XL is not an installer recipe yet; with
+`Q4_CPU_IQ=1` the CPU computes its misses too (`IQ3_S` / `IQ4_XS`): on one B580 with 32 GB single-channel DDR5 (Core Ultra 5 250K Plus, 96k context, 8-bit K/V, 104 of 256 experts cached, ~20 GB
 RAM used) 65 tok/s short answer, 73 new code, 81 file rewrite, against 57 / 63 for Q4 on the same machine.
 
-| GPU | Memory | Q2 (`--setup q2`) | Q4 (`--setup q4`) | Tested |
-|---|---|---|---|---|
-| Arc B570 | 10 GB | UD-Q2_K_XL, 64k, 4-bit K/V | UD-Q4_K_XL, 32k, 4-bit | not yet |
-| **Arc B580** | 12 GB | UD-Q2_K_XL, 96k, 8-bit | UD-Q4_K_XL, 96k, 4-bit | both |
-| Arc Pro B50 | 16 GB | UD-Q2_K_XL, 384k, 8-bit | UD-Q4_K_XL, 192k, 8-bit | not yet |
-| Arc Pro B60 | 24 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q4_K_XL, 768k, 8-bit | not yet |
-| Arc Pro B70 | 32 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q4_K_XL, 1M, 8-bit | not yet |
+| GPU | Memory | Q2 (`--setup q2`) | IQ3 (`--setup iq3`) | Q4 (`--setup q4`) | Tested |
+|---|---|---|---|---|---|
+| Arc B570 | 10 GB | UD-Q2_K_XL, 64k, 4-bit K/V | UD-IQ3_XXS, 64k, 4-bit | UD-Q4_K_XL, 32k, 4-bit | not yet |
+| **Arc B580** | 12 GB | UD-Q2_K_XL, 96k, 8-bit | UD-IQ3_XXS, 96k, 8-bit | UD-Q4_K_XL, 96k, 4-bit | Q2, Q4 (IQ3 not yet) |
+| Arc Pro B50 | 16 GB | UD-Q2_K_XL, 384k, 8-bit | UD-IQ3_XXS, 384k, 8-bit | UD-Q4_K_XL, 192k, 8-bit | not yet |
+| Arc Pro B60 | 24 GB | UD-Q2_K_XL, 1M, 8-bit | UD-IQ3_XXS, 1M, 8-bit | UD-Q4_K_XL, 768k, 8-bit | not yet |
+| Arc Pro B70 | 32 GB | UD-Q2_K_XL, 1M, 8-bit | UD-IQ3_XXS, 1M, 8-bit | UD-Q4_K_XL, 1M, 8-bit | not yet |
 
-System RAM for the experts and the n-gram table: 32 GB for Q2, 48 GB recommended for Q4. Each recipe uses an 8-bit
-K/V cache where the card can spare the memory and 4-bit where it cannot (the cache of experts gets the rest). Lunar
-Lake has no Qwen4 recipe yet. Two of the same card can split either recipe between them (`--dual`, experimental:
+System RAM for the experts and the n-gram table: 32 GB for Q2 and IQ3_XXS, 48 GB recommended for Q4. Each recipe uses
+an 8-bit K/V cache where the card can spare the memory and 4-bit where it cannot (the cache of experts gets the rest).
+Lunar Lake has no Qwen4 recipe yet. Two of the same card can split any recipe between them (`--dual`, experimental:
 each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt reading, not yet measured on two cards). Recipes: [cards-qwen4.tsv](cards-qwen4.tsv); details: [docs/qwen4.md](docs/qwen4.md).
 
 </details>

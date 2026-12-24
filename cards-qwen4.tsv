@@ -6,14 +6,17 @@
 # q2kv      its K/V cache bits: 8 where the card can spare the memory, 4 where it cannot
 # q2status  tested: run on this card; untested: sized from the card's memory
 # q4ctx, q4kv, q4status: the Q4 recipe (--setup q4: UD-Q4_K_XL)
-# default   the recipe offered first (q2 or q4)
+# iq3ctx, iq3kv, iq3status: the IQ3_XXS recipe (--setup iq3: UD-IQ3_XXS)
+# default   the recipe offered first (q2, iq3 or q4)
 #
-# Qwen4's experts always live in pinned system RAM (Q2: 12.8 GiB, Q4: 20.4 GiB) with a hot-expert cache in VRAM: the
-# cache gets what the weights in VRAM (Q2 2.3 GiB, Q4 2.6 GiB), the K/V cache, ~1 GiB of buffers and margin, prompt
-# staging and ~1.2 GiB for a desktop leave. K/V a token of context (11 attention layers + the pooled indexer keys):
-# f16 ~24.6 KB, 8-bit ~13.9 KB, 4-bit ~8 KB. A cache slot holds one expert of every layer: 52 MB (Q2) or 82 MB (Q4);
-# 256 slots = every expert on the card. More slots, fewer expert reads over PCIe: decode speed drops as the cache
-# shrinks (B580 Q2: 126 slots at 32k, 95 at 96k with f16 K/V, 10-16% slower). The recipes keep ~100+ slots where the
+# Qwen4's experts always live in pinned system RAM (Q2: 12.8 GiB, IQ3_XXS: 13.6 GiB, Q4: 20.4 GiB) with a hot-expert
+# cache in VRAM: the cache gets what the weights in VRAM (Q2 2.3 GiB, IQ3_XXS 2.4 GiB, Q4 2.6 GiB), the K/V cache,
+# ~1 GiB of buffers and margin, prompt staging and ~1.2 GiB for a desktop leave. K/V a token of context (11
+# attention layers + the pooled indexer keys):
+# f16 ~24.6 KB, 8-bit ~13.9 KB, 4-bit ~8 KB. A cache slot holds one expert of every layer: 52 MB (Q2), 54.5 MB
+# (IQ3_XXS) or 82 MB (Q4); 256 slots = every expert on the card. More slots, fewer expert reads over PCIe: decode
+# speed drops as the cache shrinks (B580 Q2: 126 slots at 32k, 95 at 96k with f16 K/V, 10-16% slower). The recipes
+# keep ~100+ slots where the
 # card allows, 8-bit K/V where that still holds, 4-bit where it does not, and spend the rest on context (the model
 # goes to 1M). Measured on the B580 (Q2, 96k): 95 slots f16, 115 8-bit, 126 4-bit. Estimated slots per recipe:
 #   B570 Q2 64k/4 ~85, Q4 32k/4 ~50 | B580 Q2 96k/8 130, Q4 96k/4 87 (measured, with lending) | B50 Q2 384k/8 ~114, Q4 192k/8 ~99 |
@@ -23,17 +26,17 @@
 # Measured on the B580 at 96k through the server (short / code / edit, tok/s): Q2 8-bit (129 slots) 92 / 118 / 164,
 # Q4 4-bit (86 slots) 81 / 101 / 145 (the experts a token misses computed by the CPU from system RAM). The prompt
 # scratch and staging are lent from the cache's last slots (counted in these slot numbers) while a prompt runs.
-# Both quants share the same second file (the 11.5 GB n-gram table, memory-mapped and read on the host every token): it
-# wants to stay in the page cache, so system RAM: Q2 32 GB, Q4 48 GB recommended (32 GB runs, with slow stretches when
-# the table is evicted).
+# All quants share the same second file (the 11.5 GB n-gram table, memory-mapped and read on the host every token): it
+# wants to stay in the page cache, so system RAM: Q2 and IQ3_XXS 32 GB, Q4 48 GB recommended (32 GB runs, with slow
+# stretches when the table is evicted). IQ3_XXS uses the same contexts and K/V bits as Q2 here and is untested.
 # Lunar Lake (integrated): none yet. The card's memory is the system's, so the cache would hold the experts twice.
 #
-#id	q2ctx	q2kv	q2status	q4ctx	q4kv	q4status	default
-b570	65536	4	untested	32768	4	untested	q2
-b580	98304	8	tested	98304	4	tested	q2
-b50	393216	8	untested	196608	8	untested	q2
-b60	1048576	8	untested	786432	8	untested	q4
-b70	1048576	8	untested	1048576	8	untested	q4
-140v	-	-	-	-	-	-	q2
-130v	-	-	-	-	-	-	q2
-lnl16	-	-	-	-	-	-	q2
+#id	q2ctx	q2kv	q2status	q4ctx	q4kv	q4status	default	iq3ctx	iq3kv	iq3status
+b570	65536	4	untested	32768	4	untested	q2	65536	4	untested
+b580	98304	8	tested	98304	4	tested	q2	98304	8	untested
+b50	393216	8	untested	196608	8	untested	q2	393216	8	untested
+b60	1048576	8	untested	786432	8	untested	q4	1048576	8	untested
+b70	1048576	8	untested	1048576	8	untested	q4	1048576	8	untested
+140v	-	-	-	-	-	-	q2	-	-	-
+130v	-	-	-	-	-	-	q2	-	-	-
+lnl16	-	-	-	-	-	-	q2	-	-	-
