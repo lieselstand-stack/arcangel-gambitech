@@ -22,7 +22,9 @@ W load_impl(sycl::queue & q, const GgufTensor * t, const std::string & name, boo
         if (required) throw std::runtime_error("model is missing tensor " + name);
         return w;
     }
-    auto alloc = [&](size_t n) { return host ? sycl::malloc_host<uint8_t>(n, q) : sycl::malloc_device<uint8_t>(n, q); };
+    auto alloc = [&](size_t n) {
+        return host ? sycl::malloc_host<uint8_t>(n, q) : device_alloc_checked<uint8_t>(q, n, name.c_str());
+    };
     uint64_t dummy = 0;
     uint64_t & tot = host ? (host_total ? *host_total : dummy) : total;
     // a pinned host destination is filled by the CPU: q.memcpy between two host buffers goes through the

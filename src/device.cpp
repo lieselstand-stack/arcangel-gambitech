@@ -50,6 +50,28 @@ void host_free_raw(const sycl::context & ctx, void * p) {
     else release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
 }
 
+void check_device_fits(const sycl::queue & q, size_t bytes, const char * what) {
+    const sycl::device dev = q.get_device();
+    if (dev.get_info<sycl::info::device::host_unified_memory>() || !dev.has(sycl::aspect::ext_intel_free_memory))
+        return;  // no reliable free-memory number to guard against
+    const uint64_t free_bytes = dev.get_info<sycl::ext::intel::info::device::free_memory>();
+    // keep a small reserve so the driver's own runtime allocations still fit after our large buffers
+    const uint64_t reserve = bytes >= (1ull << 20) ? (16ull << 20) : 0;
+    if (bytes + reserve > free_bytes) {
+        throw std::runtime_error("not enough free VRAM for " + std::string(what) + ": need " +
+                                 std::to_string((bytes + reserve) >> 20) + " MiB" +
+                                 (reserve ? " (incl. 16 MiB reserve)" : "") + ", the card has " +
+                                 std::to_string(free_bytes >> 20) + " MiB free (is another model loaded? refusing to spill to system memory)");
+    }
+}
+
+void * device_alloc_checked(const sycl::queue & q, size_t bytes, const char * what) {
+    check_device_fits(q, bytes, what);
+    void * p = sycl::malloc_device(bytes, q);
+    if (!p) throw std::runtime_error("device allocation failed for " + std::string(what));
+    return p;
+}
+
 namespace {
 struct ink_ze_event_pool_desc {
     uint32_t stype;  // ZE_STRUCTURE_TYPE_EVENT_POOL_DESC = 0x10

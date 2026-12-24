@@ -246,11 +246,10 @@ QScratch & qscratch(sycl::queue & q) {
     std::lock_guard<std::mutex> lk(g_qs_mu);
     QScratch & s = g_qs[q];
     if (!s.q8.q) {
-        s.q8.q = sycl::malloc_device<int8_t>(16384, q);
-        s.q8.d = sycl::malloc_device<float>(512, q);
-        s.q8.s = sycl::malloc_device<float>(512, q);
-        s.actq = sycl::malloc_device<float>(16384, q);
-        if (!s.q8.q || !s.q8.d || !s.q8.s || !s.actq) throw std::runtime_error("qwen4: scratch allocation failed");
+        s.q8.q = device_alloc_checked<int8_t>(q, 16384, "qwen4 scratch");
+        s.q8.d = device_alloc_checked<float>(q, 512, "qwen4 scratch");
+        s.q8.s = device_alloc_checked<float>(q, 512, "qwen4 scratch");
+        s.actq = device_alloc_checked<float>(q, 16384, "qwen4 scratch");
     }
     return s;
 }
@@ -1145,7 +1144,9 @@ void mm_lib_bf16(sycl::queue & q, const Wt & w, const float * x, int ntok, float
     if (xn > g_dqx_n) {
         q.wait();
         if (g_dqx) sycl::free(g_dqx, q);
-        g_dqx = sycl::malloc_device<sycl::half>(xn, q);
+        g_dqx = nullptr;
+        g_dqx_n = 0;
+        g_dqx = device_alloc_checked<sycl::half>(q, xn, "qwen4 dequant scratch");
         g_dqx_n = xn;
     }
     if (!g_dqx) throw std::runtime_error("qwen4: dequant scratch: out of device memory");
@@ -1168,13 +1169,17 @@ void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y,
     if (w.ktype != q::F16 && wn > g_dqw_n) {
         q.wait();
         if (g_dqw) sycl::free(g_dqw, q);
-        g_dqw = sycl::malloc_device<sycl::half>(wn, q);
+        g_dqw = nullptr;
+        g_dqw_n = 0;
+        g_dqw = device_alloc_checked<sycl::half>(q, wn, "qwen4 dequant scratch");
         g_dqw_n = wn;
     }
     if (xn > g_dqx_n) {
         q.wait();
         if (g_dqx) sycl::free(g_dqx, q);
-        g_dqx = sycl::malloc_device<sycl::half>(xn, q);
+        g_dqx = nullptr;
+        g_dqx_n = 0;
+        g_dqx = device_alloc_checked<sycl::half>(q, xn, "qwen4 dequant scratch");
         g_dqx_n = xn;
     }
     if ((w.ktype != q::F16 && !g_dqw) || !g_dqx) throw std::runtime_error("qwen4: dequant scratch: out of device memory");
@@ -1531,11 +1536,20 @@ const qwen4::Q8 & chunk_q8(sycl::queue & q, size_t n) {
         q.wait_and_throw();
         for (void * p : {(void *) c.q8.q, (void *) c.q8.d, (void *) c.q8.s})
             if (p) sycl::free(p, q);
-        c.cap = std::max(n, (size_t) 1 << 20);
-        c.q8.q = sycl::malloc_device<int8_t>(c.cap, q);
-        c.q8.d = sycl::malloc_device<float>(c.cap / 32, q);
-        c.q8.s = sycl::malloc_device<float>(c.cap / 32, q);
-        if (!c.q8.q || !c.q8.d || !c.q8.s) throw std::runtime_error("q8r: chunk scratch allocation failed");
+        const size_t cap = std::max(n, (size_t) 1 << 20);
+        c.q8 = {};
+        c.cap = 0;
+        try {
+            c.q8.q = device_alloc_checked<int8_t>(q, cap, "qwen4 chunk scratch");
+            c.q8.d = device_alloc_checked<float>(q, cap / 32, "qwen4 chunk scratch");
+            c.q8.s = device_alloc_checked<float>(q, cap / 32, "qwen4 chunk scratch");
+        } catch (...) {
+            for (void * p : {(void *) c.q8.q, (void *) c.q8.d, (void *) c.q8.s})
+                if (p) sycl::free(p, q);
+            c.q8 = {};
+            throw;
+        }
+        c.cap = cap;
     }
     return c.q8;
 }
@@ -2069,6 +2083,49 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
+    // Q4_LOWRAM host budget: whole MoE blocks stay in host memory while they fit; the remaining blocks are kept in
+    // VRAM only, so the host side fits the machine's RAM. 0 = no limit (all expert blocks in host memory).
+    const bool lowram = getenv("Q4_LOWRAM") != nullptr;
+    if (lowram && tp_n > 1) throw std::runtime_error("qwen4: Q4_LOWRAM is not supported with tensor parallel (tp_n > 1)");
+    const uint64_t host_budget = getenv("Q4_HOST_GB") ? (uint64_t) (atof(getenv("Q4_HOST_GB")) * 1073741824.0) : 0;
+    // Fail before touching VRAM/RAM when the planned split does not fit: a second instance (or another GPU
+    // user) must stop here instead of letting Level Zero spill device allocations into shared system memory.
+    if (lowram) {
+        std::vector<bool> host_exps_layer(blocks, true);  // same placement rule as the load loop below
+        uint64_t host_plan = 0, device_plan = 0;
+        if (host_budget) {
+            uint64_t host_used = 0;
+            for (int il = 0; il < blocks; ++il) {
+                const std::string b = "blk." + std::to_string(il) + ".";
+                const GgufTensor & g = need(f, b + "ffn_gate_exps.weight");
+                const GgufTensor & u = need(f, b + "ffn_up_exps.weight");
+                const GgufTensor & d = need(f, b + "ffn_down_exps.weight");
+                const size_t nb = g.n_bytes + u.n_bytes + d.n_bytes;
+                host_exps_layer[il] = host_used + nb <= host_budget;
+                if (host_exps_layer[il]) host_used += nb;
+            }
+        }
+        auto is_host_expert = [&](const std::string & name) {
+            if (name.rfind("blk.", 0) != 0) return false;
+            const size_t dot = name.find('.', 4);
+            if (dot == std::string::npos) return false;
+            const int il = atoi(name.c_str() + 4);
+            if (il < 0 || il >= blocks || !host_exps_layer[il]) return false;
+            auto ends = [&](const char * s) {
+                const size_t n = std::strlen(s);
+                return name.size() >= n && name.compare(name.size() - n, n, s) == 0;
+            };
+            return ends("ffn_gate_exps.weight") || ends("ffn_up_exps.weight") || ends("ffn_down_exps.weight");
+        };
+        for (const auto & t : f.tensors()) {
+            if (is_host_expert(t.name)) host_plan += t.n_bytes;
+            else device_plan += t.n_bytes;
+        }
+        ink::Model::check_fits(q_, device_plan, "the Qwen4 model weights");
+        if (getenv("Q4_VERBOSE"))
+            std::fprintf(stderr, "qwen4: planned weights: %.2f GiB device, %.2f GiB host\n", device_plan / 1073741824.0,
+                         host_plan / 1073741824.0);
+    }
     auto load = [&](const GgufTensor & t0, bool host) {
         Ranges rows, cols;
         plan(t0.name, rows, cols);
@@ -2078,12 +2135,34 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             if (!keep_pages) f.release(t0.data, t0.n_bytes);
         };
         Wt w;
+        if (lowram && !host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
+            (t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
+            // Q4_KE/Q5_KE/Q6_KE: the per-expert planes exp_row reads. The global-plane Q*_KR repack (load_weight) is
+            // valid for one matrix at a time; on a 3D expert block every expert would read its neighbour's bytes.
+            // Stage the repack in host memory and upload it to the checked device allocation.
+            uint8_t * dst = device_alloc_checked<uint8_t>(q_, t.n_bytes, t.name.c_str());
+            allocs_.push_back(dst);
+            std::vector<uint8_t> tmp(t.n_bytes);
+            repack_experts_k(t.type, t.data, tmp.data(), (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+            q_.memcpy(dst, tmp.data(), tmp.size()).wait();
+            rel();
+            device_bytes += t.n_bytes;
+            w.type = t.type;
+            w.ktype = t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
+            for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
+            w.row_bytes = row_bytes_of(t.type, t.ne[0]);  // nsb * block bytes: es.g is then the per-expert stride
+            w.p = dst;
+            const size_t rows = (size_t) (t.n_elements() / t.ne[0]), nb = (size_t) t.ne[0] / 32, nsb = (size_t) t.ne[0] / 256;
+            if (w.ktype == Q4_KE) { w.aux = dst + rows * nb * 16; w.arb = nsb * 16; }
+            else if (w.ktype == Q5_KE) { w.aux = dst + rows * nb * 16; w.arb = nb * 4; w.aux2 = dst + rows * nb * 20; w.arb2 = nsb * 16; }
+            else { w.aux = dst + rows * nsb * 128; w.arb = nsb * 64; w.aux2 = dst + rows * nsb * 192; w.arb2 = nsb * 18; }
+            return w;
+        }
         if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
             const size_t rows = (size_t) t.ne[1], nsb = (size_t) t.ne[0] / 256;
             const size_t lb = rows * nsb * 128, hb = rows * nsb * 64, mb = rows * nsb * 18;
-            uint8_t * dst = sycl::malloc_device<uint8_t>(lb + hb + mb, q_);
-            if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
+            uint8_t * dst = device_alloc_checked<uint8_t>(q_, lb + hb + mb, t.name.c_str());
             allocs_.push_back(dst);
             std::vector<uint8_t> hv(lb + hb + mb);
             uint8_t * pl = hv.data(), * ph = pl + lb, * pm = ph + hb;
@@ -2141,8 +2220,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
                 for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
                 w.type = w.ktype = q::F16;
                 w.row_bytes = (size_t) t.ne[0] * 2;
-                uint8_t * dst = sycl::malloc_device<uint8_t>(t.n_bytes, q_);
-                if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
+                uint8_t * dst = device_alloc_checked<uint8_t>(q_, t.n_bytes, t.name.c_str());
                 allocs_.push_back(dst);
                 q_.memcpy(dst, hv.data(), t.n_bytes).wait();
                 rel();
@@ -2153,15 +2231,22 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
         }
         for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
         w.row_bytes = row_bytes_of(t.type, t.ne[0]);
-        uint8_t * dst = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_) : sycl::malloc_device<uint8_t>(t.n_bytes, q_);
+        uint8_t * dst = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_)
+                             : device_alloc_checked<uint8_t>(q_, t.n_bytes, t.name.c_str());
         if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
         allocs_.push_back(dst);
-        const bool rp = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
+        const bool rp = t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
                         (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
         const bool rpk = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
                          (t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K);
         if (rp) {
-            repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+            if (host) {
+                repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+            } else {
+                std::vector<uint8_t> tmp(t.n_bytes);
+                repack_experts(t.type, t.data, tmp.data(), (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
+                q_.memcpy(dst, tmp.data(), tmp.size()).wait();
+            }
             w.ktype = t.type == q::IQ3_XXS ? IQ3_XXSR : t.type == q::IQ3_S ? IQ3_SR : IQ4_XSR;
         } else if (rpk) {
             repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2]);
@@ -2222,9 +2307,16 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        bool ehost = true;  // the whole block goes one way: a block split across host/VRAM would not save RAM
+        if (lowram && host_budget) {
+            const size_t nb = need(f, b + "ffn_gate_exps.weight").n_bytes + need(f, b + "ffn_up_exps.weight").n_bytes +
+                              need(f, b + "ffn_down_exps.weight").n_bytes;
+            ehost = host_bytes + nb <= host_budget;
+        }
+        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), ehost);
+        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), ehost);
+        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), ehost);
+        L.host_exps = ehost;
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -2306,6 +2398,9 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     : q_(q), m_(m), n_ctx_(n_ctx), tp_(tp) {
     kv_bits_ = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
+    auto vram_mb = [&]() { return (long long) (describe(q_.get_device()).free_bytes >> 20); };
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck start free=%lld MiB\n", vram_mb());
+    cache_hostonly_ = getenv("Q4_CACHE_HOSTONLY") != nullptr;
     const Hp & h = m.hp;
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: 4096 (+8-9% over 2048 at 8k / 16k on a B580: half the PCIe expert traffic a token; the lent
@@ -2333,7 +2428,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         // 4096 with lending (lend_begin): the cache's own slots (S0) hold the scratch and the staging areas in V of them
         const double S0 = (fr - margin - kv - other) / (double) per_slot;
         const double V4 = ((double) 4096 * 385 * 1024 + 2.0 * (h.n_expert - S0) * maxe) / ((double) per_slot - 2.0 * maxe);
-        const bool lend4 = !getenv("Q4_NO_LEND") && S0 < h.n_expert && S0 >= 64 && S0 - V4 >= 32;
+        const bool lend4 = !getenv("Q4_NO_LEND") && !cache_hostonly_ && S0 < h.n_expert && S0 >= 64 && S0 - V4 >= 32;
         for (int tb : {4096, 2048, 1024}) {
             const double avail = fr - margin - kv - other - (double) tb * 385 * 1024;
             const double S = (avail - 2.0 * h.n_expert * maxe) / ((double) per_slot - 2.0 * maxe);
@@ -2344,7 +2439,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         }
     }
     auto dev = [&](size_t n) {
-        float * p = sycl::malloc_device<float>(n, q_);
+        float * p = device_alloc_checked<float>(q_, n, "qwen4 engine tensor");
         if (!p) throw std::runtime_error("qwen4 engine: allocation failed");
         allocs_.push_back(p);
         return p;
@@ -2362,13 +2457,13 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             ssm_.push_back(nullptr);
             if (h.head_dim != 256) throw std::runtime_error("qwen4 engine: K/V rows of 256");
             const size_t n = (size_t) n_ctx * h.n_head_kv * kv_rb(kv_bits_);
-            kc_.push_back(sycl::malloc_device<uint8_t>(n, q_));
-            vc_.push_back(sycl::malloc_device<uint8_t>(n, q_));
-            if (!kc_.back() || !vc_.back()) throw std::runtime_error("qwen4 engine: KV allocation failed");
+            kc_.push_back(device_alloc_checked<uint8_t>(q_, n, "qwen4 KV cache"));
+            vc_.push_back(device_alloc_checked<uint8_t>(q_, n, "qwen4 KV cache"));
             allocs_.push_back(kc_.back());
             allocs_.push_back(vc_.back());
         }
     }
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck attn free=%lld MiB\n", vram_mb());
     ple_hist_ = dev((size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
     x_ = dev(HD);
     xn_ = dev(HD);
@@ -2383,13 +2478,14 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     out_ = dev(D);
     qscratch(q_);
     logits_ = dev(h.n_vocab);
-    ids_ = sycl::malloc_device<int32_t>(16, q_);
+    ids_ = device_alloc_checked<int32_t>(q_, 16, "qwen4 device buffer");
     wts_ = dev(16);
     allocs_.push_back(ids_);
     logits_host_.resize(h.n_vocab);
     att_part_ = dev((size_t) 16 * h.n_head_kv * 64 * 8 * 258);
     shb_ = dev((size_t) 16 * D);
     sh_t_ = dev((size_t) 16 * (3 * h.n_ff_shexp + 16) + 16);
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck base free=%lld MiB\n", vram_mb());
     {
         // raw indexer keys are only read to pool their block: a ring over the last chunk (+ the block it starts in)
         const int tb = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
@@ -2409,12 +2505,13 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         const size_t TBs = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
         iq_ = dev(TBs * h.idx_heads * h.idx_dim);
         isc_ = dev((size_t) SQ * (n_ctx / h.idx_pool + 1));
-        sel_ = sycl::malloc_device<int32_t>(TBs * SEL_MAX, q_);
-        sel_n_ = sycl::malloc_device<int32_t>(TBs, q_);
+        sel_ = device_alloc_checked<int32_t>(q_, TBs * SEL_MAX, "qwen4 indexer selection");
+        sel_n_ = device_alloc_checked<int32_t>(q_, TBs, "qwen4 device buffer");
         allocs_.push_back(sel_);
         allocs_.push_back(sel_n_);
         if (h.idx_top_k + h.idx_pool - 1 > SEL_MAX) throw std::runtime_error("qwen4: indexer budget");
     }
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck idx free=%lld MiB\n", vram_mb());
     // speculative decoding: per-token snapshots of the recurrent state for SPEC_MAX_ - 1 tokens
     SPEC_MAX_ = getenv("Q4_SPEC_MAX") ? std::max(2, atoi(getenv("Q4_SPEC_MAX"))) : FT;  // checks up to the fused pass
     if (h.has_mtp && !getenv("Q4_NO_SPEC")) {
@@ -2438,6 +2535,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         m_hin_ = dev((size_t) MR_ * HD);
         pending_h_ = dev(HD);
     }
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck specmtp free=%lld MiB\n", vram_mb());
     cq_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
     // batched path scratch: a chunk of TB_ tokens (big: the prompt chunk; small: 128 rows for decode, checks, MTP rows
     // and short prompts; the big set may be lent from the expert cache, see lend_begin)
@@ -2449,12 +2547,13 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         b_meta_host_ = sycl::malloc_host<int32_t>(3 * NP + 2 * maxt, q_);
         b_ptr_host_ = sycl::malloc_host<const uint8_t *>(3 * maxt, q_);
         allocs_.insert(allocs_.end(), {(void *) b_meta_host_, (void *) b_ptr_host_});
-        uint8_t * sb = sycl::malloc_device<uint8_t>(scratch_bytes(small_tb), q_);
+        uint8_t * sb = device_alloc_checked<uint8_t>(q_, scratch_bytes(small_tb), "qwen4 scratch");
         if (!b_meta_host_ || !b_ptr_host_ || !sb) throw std::runtime_error("qwen4 engine: allocation failed");
         allocs_.push_back(sb);
         bs_small_ = carve_scratch(sb, small_tb);
         set_scratch(bs_small_);
     }
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck scratchsmall free=%lld MiB\n", vram_mb());
     // hot-expert cache: every layer gets the same number of slots, from the VRAM left above a margin
     // (Q4_CACHE_SLOTS sets it); slot = [gate | up | down] of one expert
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
@@ -2468,11 +2567,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         max_expert_ = std::max(max_expert_, es.total);
     }
     stage_n_ = getenv("Q4_STAGE") ? std::max(8, atoi(getenv("Q4_STAGE"))) : 24;  // experts a small batch can miss (staged)
-    stage_ = sycl::malloc_device<uint8_t>((size_t) stage_n_ * max_expert_, q_);
-    ptr_dev_ = sycl::malloc_device<const uint8_t *>(3 * h.n_used, q_);
+    stage_ = device_alloc_checked<uint8_t>(q_, (size_t) stage_n_ * max_expert_, "qwen4 expert staging");
+    ptr_dev_ = device_alloc_checked<const uint8_t *>(q_, 3 * h.n_used, "qwen4 device buffer");
     ids_host_ = sycl::malloc_host<int32_t>(16 * h.n_used, q_);
     ptr_host_ = sycl::malloc_host<const uint8_t *>(3 * 128, q_);
     allocs_.insert(allocs_.end(), {(void *) stage_, (void *) ptr_dev_, (void *) ids_host_, (void *) ptr_host_});
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck stage free=%lld MiB stage_n=%d max_exp=%zu\n", vram_mb(), stage_n_, max_expert_);
     size_t per_slot = 0;
     for (const auto & es : esz_) per_slot += es.total;
     const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch)
@@ -2487,13 +2587,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     // staging (big_b + two areas for the experts outside slots [0, S1))
     int64_t S_total = std::min<int64_t>(h.n_expert, ((int64_t) fr - (int64_t) margin) / (int64_t) per_slot), V = 0;
     while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b + 2 * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_) ++V;
-    lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= 16 &&
-            S_total > nolend;
+    lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && !cache_hostonly_ && nolend < h.n_expert &&
+            S_total - V >= 16 && S_total > nolend;
     if (lend_) {
         slots_ = (int) S_total;
         S1_ = (int) (S_total - V);
-        lend_base_ = sycl::malloc_device<uint8_t>((size_t) V * per_slot, q_);
-        if (!lend_base_) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
+        lend_base_ = device_alloc_checked<uint8_t>(q_, (size_t) V * per_slot, "qwen4 expert cache");
         allocs_.push_back(lend_base_);
         bs_big_ = carve_scratch(lend_base_, big_tb);
         bstage_big_ = lend_base_ + (scratch_bytes(big_tb) + 255) / 256 * 256;
@@ -2504,19 +2603,19 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         slots_ = std::max(0, std::min(slots_, h.n_expert));
         S1_ = slots_;
         if (big_b) {
-            uint8_t * bb = sycl::malloc_device<uint8_t>((size_t) big_b, q_);
-            if (!bb) throw std::runtime_error("qwen4 engine: prompt scratch allocation failed");
+            uint8_t * bb = device_alloc_checked<uint8_t>(q_, (size_t) big_b, "qwen4 prompt scratch");
             allocs_.push_back(bb);
             bs_big_ = carve_scratch(bb, big_tb);
             set_scratch(bs_big_);  // permanent
         }
         bstage_n_ = h.n_expert - slots_;
+        if (getenv("Q4_BSTAGE")) bstage_n_ = std::max(0, std::min(bstage_n_, atoi(getenv("Q4_BSTAGE"))));
         if (bstage_n_) {
-            bstage_ = sycl::malloc_device<uint8_t>((size_t) 2 * bstage_n_ * max_expert_, q_);
-            if (!bstage_) throw std::runtime_error("qwen4 engine: staging allocation failed");
+            bstage_ = device_alloc_checked<uint8_t>(q_, (size_t) 2 * bstage_n_ * max_expert_, "qwen4 expert staging");
             allocs_.push_back(bstage_);
         }
     }
+    if (getenv("Q4_VERBOSE")) std::fprintf(stderr, "qwen4: engine ck bigstage free=%lld MiB big_b=%lld bstage_n=%d\n", vram_mb(), (long long) big_b, bstage_n_);
     pf_idx_.assign(2, std::vector<int>(h.n_expert, -1));
     if (getenv("Q4_COPYTEST") && bstage_n_) {  // host -> VRAM throughput of the expert copies
         const Layer & L0 = m.layers[0];
@@ -2543,12 +2642,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     {
         size_t lofs = 0;
         for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
-            cache_.push_back(S1_ ? sycl::malloc_device<uint8_t>((size_t) S1_ * esz_[il].total, q_) : nullptr);
-            if (S1_ && !cache_.back()) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
+            const bool want_cache = S1_ && (!cache_hostonly_ || m.layers[il].host_exps);
+            cache_.push_back(want_cache ? device_alloc_checked<uint8_t>(q_, (size_t) S1_ * esz_[il].total, "qwen4 expert cache") : nullptr);
             if (cache_.back()) allocs_.push_back(cache_.back());
             cache2_.push_back(lend_ ? lend_base_ + lofs : nullptr);
             lofs += (size_t) (slots_ - S1_) * esz_[il].total;
-            for (int sl = 0; sl < slots_; ++sl) load_slot(il, sl, sl);
+            if (cache_.back()) for (int sl = 0; sl < slots_; ++sl) load_slot(il, sl, sl);
         }
     }
     q_.wait();
@@ -2575,9 +2674,9 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         }
     }
 #ifdef INK_MKL
-    if (getenv("Q4_DQTEST") && slots_ >= 64) {  // decode throughput: gate matrices of 64 cached experts of layer 0
+    if (getenv("Q4_DQTEST") && slots_ >= 64 && cache_[0]) {  // decode throughput: gate matrices of 64 cached experts of layer 0
         const Layer & L0 = m.layers[0];
-        sycl::half * out = sycl::malloc_device<sycl::half>((size_t) 512 * 2048, q_);
+        sycl::half * out = device_alloc_checked<sycl::half>(q_, (size_t) 512 * 2048, "qwen4 device buffer");
         Wt w = L0.gate_exps;
         for (int rep = 0; rep < 2; ++rep) {
             q_.wait();
@@ -2596,12 +2695,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     {
         // device-side routing tables (route_small): slot per (layer, expert), the pinned host copies, usage counters
         const int nL = (int) cmap_.size();
-        cmap_dev_ = sycl::malloc_device<int32_t>((size_t) nL * h.n_expert, q_);
-        hptr_dev_ = sycl::malloc_device<const uint8_t *>((size_t) nL * h.n_expert * 3, q_);
-        cnt_dev_ = sycl::malloc_device<uint32_t>((size_t) nL * h.n_expert, q_);
-        r_ids_ = sycl::malloc_device<int32_t>(16 * h.n_used, q_);
-        r_wts_ = sycl::malloc_device<float>(16 * h.n_used, q_);
-        r_ptr_ = sycl::malloc_device<const uint8_t *>(3 * 128, q_);
+        cmap_dev_ = device_alloc_checked<int32_t>(q_, (size_t) nL * h.n_expert, "qwen4 device buffer");
+        hptr_dev_ = device_alloc_checked<const uint8_t *>(q_, (size_t) nL * h.n_expert * 3, "qwen4 device buffer");
+        cnt_dev_ = device_alloc_checked<uint32_t>(q_, (size_t) nL * h.n_expert, "qwen4 device buffer");
+        r_ids_ = device_alloc_checked<int32_t>(q_, 16 * h.n_used, "qwen4 device buffer");
+        r_wts_ = device_alloc_checked<float>(q_, 16 * h.n_used, "qwen4 device buffer");
+        r_ptr_ = device_alloc_checked<const uint8_t *>(q_, 3 * 128, "qwen4 device buffer");
         allocs_.insert(allocs_.end(), {(void *) cmap_dev_, (void *) hptr_dev_, (void *) cnt_dev_, (void *) r_ids_, (void *) r_wts_, (void *) r_ptr_});
         std::vector<const uint8_t *> hp((size_t) nL * h.n_expert * 3);
         for (int il = 0; il < nL; ++il) {
@@ -2618,9 +2717,20 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         upload_cmap();
         q_.wait();
     }
-    std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s\n", slots_, h.n_expert,
-                 (double) slots_ * per_slot / 1073741824.0, big_tb,
-                 lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "");
+    if (cache_hostonly_) {
+        int cl = 0;
+        size_t cb = 0;
+        for (int il = 0; il < (int) cache_.size(); ++il)
+            if (cache_[il]) {
+                ++cl;
+                cb += (size_t) slots_ * esz_[il].total;
+            }
+        std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts on %d host layers (%.2f GiB), prompt chunk %d\n", slots_,
+                     h.n_expert, cl, (double) cb / 1073741824.0, big_tb);
+    } else
+        std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s\n", slots_, h.n_expert,
+                     (double) slots_ * per_slot / 1073741824.0, big_tb,
+                     lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "");
     reset();
 }
 
@@ -2703,6 +2813,7 @@ void Engine::lend_end() {
 }
 
 void Engine::load_slot(int il, int sl, int e) {
+    if (!cache_[il]) return;
     const Layer & L = m_.layers[il];
     const ExpertSizes & es = esz_[il];
     uint8_t * dst = slot_ptr(il, sl);
@@ -2756,6 +2867,7 @@ void Engine::check_cache() {
     const Hp & h = m_.hp;
     long bad = 0, n = 0;
     for (int il = 0; il < nld_; ++il) {
+        if (!cache_[il]) continue;
         const Layer & L = m_.layers[il];
         const ExpertSizes & es = esz_[il];
         std::vector<uint8_t> v(es.g + es.u + es.d);
@@ -2818,6 +2930,7 @@ void Engine::refresh_cache(bool trunk) {
     }
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
         if (dcache_ && !trunk && il < nld_) continue;  // the device manages these layers between prompts
+        if (!cache_[il]) continue;  // expert block in VRAM: read direct, no cache copy
         std::vector<int> order(h.n_expert);
         for (int e = 0; e < h.n_expert; ++e) order[e] = e;
         const auto & c = cnt_[il];
@@ -3357,7 +3470,7 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
         int n = 0;
         for (int e = 0; e < h.n_expert; ++e) {
             idx[e] = -1;
-            if (cmap_[l][e] >= 0 || n >= bstage_n_) continue;
+            if (!Ll.host_exps || cmap_[l][e] >= 0 || n >= bstage_n_) continue;
             uint8_t * st = bstage_ + ((size_t) (l % 2) * bstage_n_ + n) * max_expert_;
             cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.g, es.g);
             cq_->memcpy(st + es.g, Ll.up_exps.p + (size_t) e * es.u, es.u);
@@ -3497,7 +3610,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
         MT(3);
         // the argmax on the GPU (drafts are greedy): only the token ids cross to the host
         if (!m_am_) {
-            m_am_ = sycl::malloc_device<int32_t>(16, q_);
+            m_am_ = device_alloc_checked<int32_t>(q_, 16, "qwen4 MTP argmax");
             m_am_h_ = sycl::malloc_host<int32_t>(16, q_);
             allocs_.push_back(m_am_);
             allocs_.push_back(m_am_h_);
@@ -3539,8 +3652,7 @@ int32_t Engine::step_argmax(int32_t tok, int pos) {
 void Engine::ensure_sampler() {
     if (smp_lse_) return;
     auto al = [&](size_t bytes) {
-        void * p = sycl::malloc_device(bytes, q_);
-        if (!p) throw std::runtime_error("qwen4 sampler: device allocation failed");
+        void * p = device_alloc_checked(q_, bytes, "qwen4 sampler");
         allocs_.push_back(p);
         return p;
     };
@@ -3789,7 +3901,8 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
     });
     tm.tick(1);
     const uint8_t ** pg = r_ptr_, ** pu = r_ptr_ + 128, ** pd = r_ptr_ + 256;
-    static const bool host_route = getenv("Q4_HOST_ROUTE") != nullptr;
+    static const bool host_route_env = getenv("Q4_HOST_ROUTE") != nullptr;
+    const bool host_route = host_route_env && L.host_exps;
     if (!host_route) {
         // on the GPU: each pair's expert from the hot-expert cache or straight from pinned host memory (zero-copy reads
         // are coalesced in the repacked layouts: ~11 GB/s, as fast as staging them by DMA); counts for the cache refresh
@@ -3802,7 +3915,7 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
         const ExpertSizes es = esz_[il];
         q_.parallel_for(sycl::range<1>((size_t) NP), [=](sycl::id<1> i) {
             const int e = ids[i];
-            const int sl = cm[e];
+            const int sl = cbase || cbase2 ? cm[e] : -1;
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> a(cnt[e]);
             a.fetch_add(1u);
             if (sl >= 0) {
@@ -4892,8 +5005,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
         if (igemm && nq * nbmax >= 65536) {
             constexpr int BC = 16384;  // blocks a GEMM (scratch [SQ * NI][BC])
             if (!ic_) {
-                ic_ = sycl::malloc_device<float>((size_t) SQ * NI * BC, q_);
-                if (!ic_) throw std::runtime_error("qwen4: indexer scratch: out of device memory");
+                ic_ = device_alloc_checked<float>(q_, (size_t) SQ * NI * BC, "qwen4 indexer scratch");
                 allocs_.push_back(ic_);
             }
             float * C = ic_;
@@ -5122,7 +5234,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     const Layer & L = m_.layers[il];
     const int D = h.n_embd, NE = h.n_expert, NU = h.n_used, FF = h.n_ff_exp;
     Q8 q8{b_q_, b_qd_, b_qs_};
-    if (T <= 16 && !getenv("Q4_HOST_ROUTE")) {
+    if (T <= 16 && !(getenv("Q4_HOST_ROUTE") && L.host_exps)) {
         route_small(il, T, x, out);  // routed experts + the shared expert
         return;
     }
@@ -5197,7 +5309,12 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         if (!cnt[e]) continue;
         const int sl = cmap_[il][e];
         const uint8_t * g, * u, * d;
-        if (sl >= 0) {
+        if (!L.host_exps) {
+            // expert block resident in VRAM: read it directly (no cache, staging or prefetch)
+            g = L.gate_exps.p + (size_t) e * es.g;
+            u = L.up_exps.p + (size_t) e * es.u;
+            d = L.down_exps.p + (size_t) e * es.d;
+        } else if (sl >= 0) {
             g = slot_ptr(il, sl);
             u = g + es.g;
             d = u + es.u;
@@ -8094,14 +8211,12 @@ namespace ink::qwen4 {
 void Engine::fused_alloc() {
     const Hp & h = m_.hp;
     auto dev = [&](size_t n) {
-        float * p = sycl::malloc_device<float>(n, q_);
-        if (!p) throw std::runtime_error("qwen4 fused: allocation failed");
+        float * p = device_alloc_checked<float>(q_, n, "qwen4 fused workspace");
         allocs_.push_back(p);
         return p;
     };
     auto devi = [&](size_t n) {
-        int32_t * p = sycl::malloc_device<int32_t>(n, q_);
-        if (!p) throw std::runtime_error("qwen4 fused: allocation failed");
+        int32_t * p = device_alloc_checked<int32_t>(q_, n, "qwen4 fused workspace");
         allocs_.push_back(p);
         return p;
     };
@@ -8115,7 +8230,7 @@ void Engine::fused_alloc() {
     f_res_ = dev(FT * HD);
     f_res2_ = dev(FT * HD);
     f_xn_ = dev(FT * HD);
-    f_q_ = sycl::malloc_device<int8_t>(FT * 16384, q_);
+    f_q_ = device_alloc_checked<int8_t>(q_, FT * 16384, "qwen4 fused workspace");
     allocs_.push_back(f_q_);
     f_qd_ = dev(FT * 512);
     f_qs_ = dev(FT * 512);
@@ -8134,16 +8249,16 @@ void Engine::fused_alloc() {
     f_lg_ = dev(FT * LGS);
     f_ids_ = devi(FT * NUF);
     f_wts_ = dev(FT * NUF);
-    f_ptr_ = sycl::malloc_device<const uint8_t *>(3 * FT * NUF, q_);
+    f_ptr_ = device_alloc_checked<const uint8_t *>(q_, 3 * FT * NUF, "qwen4 fused workspace");
     allocs_.push_back(f_ptr_);
     f_sg_ = dev(FT);
-    f_aq_ = sycl::malloc_device<int8_t>(FT * NUF * FT * 512, q_);  // pairs, or (distinct expert, token) rows
+    f_aq_ = device_alloc_checked<int8_t>(q_, FT * NUF * FT * 512, "qwen4 fused workspace");  // pairs, or (distinct expert, token) rows
     allocs_.push_back(f_aq_);
     f_ad_ = dev(FT * NUF * FT * 16);
     f_as_ = dev(FT * NUF * FT * 16);
     f_uw_ = dev(FT * NUF * FT);
     f_nu_ = devi(1);
-    f_sq_ = sycl::malloc_device<int8_t>(FT * 512, q_);
+    f_sq_ = device_alloc_checked<int8_t>(q_, FT * 512, "qwen4 fused workspace");
     allocs_.push_back(f_sq_);
     f_sd_ = dev(FT * 16);
     f_ss_ = dev(FT * 16);
@@ -8158,29 +8273,35 @@ void Engine::fused_alloc() {
     nld_ = h.n_layer + (h.has_mtp && !getenv("Q4_MTP_HOSTCACHE") ? 1 : 0);
     if (dcache_) {
         for (int il = 0; il < nld_; ++il)
-            if ((esz_[il].g | esz_[il].u | esz_[il].d) % 16) dcache_ = false;
+            if (cache_[il] && m_.layers[il].host_exps && (esz_[il].g | esz_[il].u | esz_[il].d) % 16) dcache_ = false;
     }
     if (dcache_) {
         slote_dev_ = devi((size_t) nld_ * slots_);
         score_dev_ = dev((size_t) nld_ * h.n_expert);
         jobs_dev_ = devi(1 + 2 * FT * NUF);
-        f_csrc_ = sycl::malloc_device<const uint8_t *>(3 * FT * NUF, q_);
+        f_csrc_ = device_alloc_checked<const uint8_t *>(q_, 3 * FT * NUF, "qwen4 fused workspace");
         allocs_.push_back(f_csrc_);
         f_ctr_ = devi(1);
         q_.fill(f_ctr_, 0, 1);
         q_.fill(jobs_dev_, 0, 1);
         push_cache();
-        const Layer & L0 = m_.layers[0];
-        bool cpu_ok = !getenv("Q4_NO_CPU") && CpuMoe::supports(L0.gate_exps.ktype, L0.down_exps.ktype);
-        for (int il = 0; il < nld_ && cpu_ok; ++il)
+        bool cpu_ok = !getenv("Q4_NO_CPU");
+        bool any_cpu_layer = false;
+        for (int il = 0; il < nld_ && cpu_ok; ++il) {
+            if (!cache_[il] || !m_.layers[il].host_exps) continue;
+            any_cpu_layer = true;
             cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
                      CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
+        }
+        if (!any_cpu_layer) cpu_ok = false;
         // the IQ formats (UD-Q2_K_XL, UD-Q3_K_XL) only with Q4_CPU_IQ=1: on a B580 + 6-core Ryzen 5 5600X (Q2, 96k, ~115
         // slots) the CPU path decoded 2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71 vs 78) and
         // about even with copy + MTP drafting; a CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k: +4%)
         bool iq = false;
-        for (int il = 0; il < nld_; ++il)
+        for (int il = 0; il < nld_; ++il) {
+            if (!cache_[il] || !m_.layers[il].host_exps) continue;
             for (uint32_t t : {m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype}) iq |= t == IQ3_XXSR || t == IQ3_SR || t == IQ4_XSR;
+        }
         const bool iq_off = cpu_ok && iq && !getenv("Q4_CPU_IQ");
         if (iq_off) cpu_ok = false;
         if (cpu_ok) {
@@ -8206,6 +8327,8 @@ void Engine::fused_alloc() {
             std::string why;
             if (getenv("Q4_NO_CPU")) {
                 why = "Q4_NO_CPU is set";
+            } else if (!any_cpu_layer) {
+                why = "no cache-backed host-resident expert layers (Q4_CACHE_HOSTONLY / Q4_HOST_GB)";
             } else if (iq_off) {
                 why = "IQ expert formats, off by default (Q4_CPU_IQ=1 computes them on the CPU, which may help with many cores)";
             } else if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
@@ -8216,6 +8339,7 @@ void Engine::fused_alloc() {
                     return std::string(ti ? ti->name : "?");
                 };
                 for (int il = 0; il < nld_ && why.empty(); ++il) {
+                    if (!cache_[il] || !m_.layers[il].host_exps) continue;
                     const Layer & L = m_.layers[il];
                     if (L.gate_exps.ktype != L.up_exps.ktype || !CpuMoe::supports(L.gate_exps.ktype, L.down_exps.ktype))
                         why = "no CPU kernel for layer " + std::to_string(il) + "'s expert formats (gate " + name(L.gate_exps.type) + ", up " +
@@ -8265,6 +8389,7 @@ void Engine::fill_layer(int il, int T) {
              hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, 0.0f, jobs_dev_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
     C.S1 = S1_;
+    if (!cache_[il]) C.S = 0;
     k_fill(q_, C, T, kprof ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
 }
 
@@ -8416,7 +8541,7 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev, int sig) 
     }
     const int32_t * jb = jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF);
     static const int defer = getenv("Q4_DEFER") ? atoi(getenv("Q4_DEFER")) : 1;
-    if (defer && jb[0] > 0) {  // the admitted experts into their slots on the copy engine
+    if (defer && cache_[il] && jb[0] > 0) {  // the admitted experts into their slots on the copy engine
         sycl::event ev;
         for (int j = 0; j < jb[0]; ++j) {
             const int m = jb[1 + 2 * j], v = jb[2 + 2 * j];
@@ -8448,10 +8573,11 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
              hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_, f_csrc_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
     C.S1 = S1_;
+    if (!cache_[il]) C.S = 0;
     static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
-    C.forcehit = forcehit;
+    C.forcehit = forcehit && cache_[il] ? 1 : 0;
     if (kprof && !rec) C.stat = (uint32_t *) f_miss_;
-    const bool cpum = cpu_ && !forcehit;
+    const bool cpum = cpu_ && !forcehit && L.host_exps && cache_[il];
     if (cpum) {
         C.cpuj = cpuj_host_;
         C.xf = f_mixed_;
@@ -8839,7 +8965,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("moe router");
             const ExpertSizes & es = esz_[il];
             ExpPtrs E{cmap_dev_ + (size_t) il * h.n_expert, hptr_dev_ + (size_t) il * h.n_expert * 3, cnt_dev_ + (size_t) il * h.n_expert,
-                      cache_[il], es.g, es.u, es.total, getenv("Q4_FORCEHIT") ? slots_ : 0, kprof ? (uint32_t *) f_miss_ : nullptr};
+                      cache_[il], es.g, es.u, es.total, getenv("Q4_FORCEHIT") && cache_[il] ? slots_ : 0,
+                      kprof ? (uint32_t *) f_miss_ : nullptr};
             E.cache2 = lend_ ? cache2_[il] : nullptr;
             E.S1 = S1_;
             const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
@@ -8849,6 +8976,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                          hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_};
                 C.cache2 = lend_ ? cache2_[il] : nullptr;
                 C.S1 = S1_;
+                if (!cache_[il]) C.S = 0;
                 k_ftopk2(q_, T, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C);
                 MK("moe topk");
                 static const bool split = getenv("Q4_FILL_SPLIT") != nullptr;  // measured: no gain
@@ -9149,6 +9277,7 @@ void Engine::ftest() {
                          hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, 0.97f, jobs_dev_, f_csrc_};
                 C.cache2 = lend_ ? cache2_[il] : nullptr;
                 C.S1 = S1_;
+                if (!cache_[il]) C.S = 0;
                 const UOut U = getenv("Q4_FTEST_NOU") ? UOut{} : UOut{f_uw_, f_nu_};
                 uint32_t * ctr = (uint32_t *) f_ctr_;
                 if (TT == 1) k_router_topk<1>(q_, TT, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
@@ -9172,7 +9301,8 @@ void Engine::ftest() {
         auto topk = [&](int il) {
             const ExpertSizes & es = esz_[il];
             ExpPtrs E{cmap_dev_ + (size_t) il * h.n_expert, hptr_dev_ + (size_t) il * h.n_expert * 3, cnt_dev_ + (size_t) il * h.n_expert,
-                      cache_[il], es.g, es.u, es.total, getenv("Q4_FTEST_SLOTS") ? atoi(getenv("Q4_FTEST_SLOTS")) : slots_};
+                      cache_[il], es.g, es.u, es.total,
+                      cache_[il] ? (getenv("Q4_FTEST_SLOTS") ? atoi(getenv("Q4_FTEST_SLOTS")) : slots_) : 0};
             E.cache2 = lend_ ? cache2_[il] : nullptr;
             E.S1 = S1_;
             k_ftopk(q_, T, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, E);
@@ -9249,7 +9379,7 @@ void Engine::ftest() {
             dn2(i % h.n_layer, std::integral_constant<int, 2>{});
         });
     }
-    {  // concurrency: a zero-copy reader on a second queue while matvecs run on q_
+    if (cache_[0]) {  // concurrency: a zero-copy reader on a second queue while matvecs run on q_
         sycl::queue q2 = make_queue_in(q_.get_context(), q_.get_device());
         const Layer & L0 = m_.layers[0];
         const uint8_t * hsrc = L0.gate_exps.p;  // pinned host

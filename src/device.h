@@ -63,4 +63,15 @@ std::vector<int> auto_prompt_chunks(const sycl::device & dev);
 void * host_alloc_uncached(const sycl::context & ctx, size_t bytes, unsigned flags = 2);
 void host_free_raw(const sycl::context & ctx, void * p);
 
+// Device allocation that refuses to overcommit VRAM. Intel's Level Zero runtime silently backs mallocs
+// past the card's free memory with shared system memory instead of returning null, which makes the engine
+// crawl and eventually lose the device. This checks the reported free VRAM first (with a small reserve for
+// allocations of at least 1 MiB) and throws a clear error before the spill can happen. Free with sycl::free.
+void check_device_fits(const sycl::queue & q, size_t bytes, const char * what);
+void * device_alloc_checked(const sycl::queue & q, size_t bytes, const char * what);
+template <typename T>
+T * device_alloc_checked(const sycl::queue & q, size_t n, const char * what) {
+    return static_cast<T *>(device_alloc_checked(q, n * sizeof(T), what));
+}
+
 }  // namespace ink

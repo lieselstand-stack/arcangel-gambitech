@@ -56,8 +56,7 @@ TpPair::TpPair(const std::string & path, int n_ctx, int chunk, int kv_bits, cons
     for (int s = 0; s < 2; ++s) {
         float * buf;  // what shard s reads: the other shard's partials
         if (link_.p2p) {
-            buf = (float *) sycl::malloc_device(2 * xb, *q_[s]);
-            if (!buf) throw std::runtime_error("tensor parallel: device allocation for the exchanges failed");
+            buf = ink::device_alloc_checked<float>(*q_[s], 2 * xb, "tensor parallel exchange buffer");
             dev_allocs_.push_back({buf, s});
         } else {
             buf = (float *) host_alloc_uncached(*ctx_, 2 * xb);

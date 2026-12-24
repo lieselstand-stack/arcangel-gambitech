@@ -66,6 +66,7 @@ struct Layer {
     Wt gate_inp, gate_exps, up_exps, down_exps, gate_inp_shexp, gate_shexp, up_shexp, down_shexp;
     // MTP (block 40)
     Wt eh_proj, enorm, hnorm, head_norm, head_down, head_up;
+    bool host_exps = true;  // Q4_LOWRAM: this block's experts live in pinned host memory (false: device-resident)
 };
 
 class Model {
@@ -300,6 +301,7 @@ private:
     struct ExpertSizes { size_t g = 0, u = 0, d = 0, total = 0; };
     std::vector<ExpertSizes> esz_;
     size_t max_expert_ = 0;
+    bool cache_hostonly_ = false;  // Q4_CACHE_HOSTONLY: slots only for layers whose experts live in host memory
     int slots_ = 0, since_refresh_ = 0;
     long hits_ = 0, misses_ = 0;
     std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_) of the hot-expert cache
