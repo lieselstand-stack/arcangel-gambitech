@@ -3654,7 +3654,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
         macc[k] += std::chrono::duration<double, std::micro>(t - mt0).count();
         mt0 = t;
     };
-    // e = rmsnorm(embedding) * enorm, h = per-stream rmsnorm(h) * hnorm, x_s = eh_proj . [e ; h_s]
+    // e = rmsnorm(embedding) * enorm, h = rmsnorm(h over the full hc*n_embd residual) * hnorm, x_s = eh_proj . [e ; h_s]
     int32_t * dt = b_ids_;
     q_.memcpy(dt, toks, (size_t) R * sizeof(int32_t));
     const uint8_t * ep = m_.tok_embd.p;
@@ -3664,7 +3664,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     if (img_) put_images(e, 1, pos0, R);
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
-    rms(q_, hin, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
+    rms(q_, hin, L.hnorm.f32(), HD, hn, HD, R, h.eps, 1);  // one shared hnorm gamma for every token row
     float * cat = b_a_;
     q_.parallel_for(sycl::range<1>((size_t) R * hc * 2 * D), [=](sycl::id<1> i) {
         const size_t rs = i[0] / (2 * D), j = i[0] % (2 * D), r = rs / hc;
