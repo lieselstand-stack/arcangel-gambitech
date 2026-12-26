@@ -20,6 +20,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   `UD-IQ3_XXS` from `unsloth/Qwen4-35B-A3B-GGUF`, or use an existing copy with `--model FILE` (the filename
   `*IQ3_XXS*` selects the recipe). The engine already reads its IQ3_XXS / IQ3_S / IQ4_XS experts. The card contexts
   and K/V bits follow the Q2 recipe for now; IQ3_XXS is not benchmarked or tested on a card yet.
+- **Qwen4 reads images.** `--mmproj mmproj-*.gguf` (or `ARCANGEL_MMPROJ`) loads Qwen4's image projector
+  (`qwen3vl_merger`) and `/v1/chat/completions` then takes `image_url` parts with base64 `data:` URLs, several per
+  request. Images are encoded on the CPU and take no VRAM from the expert cache; follow-up turns do not encode them
+  again. Without the option nothing changes. See [docs/vision.md](docs/vision.md) (#50).
 
 ## v1.3.0
 

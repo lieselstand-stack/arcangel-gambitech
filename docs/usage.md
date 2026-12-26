@@ -8,8 +8,9 @@ journalctl --user -u arcangel -f       # logs
 
 The API is at `http://127.0.0.1:8082/v1` with the model name `inkling-2-mini`. It has no authentication, so it
 listens on localhost only. `GET /stats` gives running totals: requests, tokens, tok/s, the last answer's
-timings and how much of the context is in use. `GET /metrics` gives the same and more for Prometheus (see
-[Monitoring](#monitoring)).
+timings and how much of the context is in use. `POST /v1/cache/clear` drops the live KV cache, the prompt snapshot and
+all stashed conversations without reloading the model (it returns `cleared_tokens` and `dropped_stashes`). `GET /metrics`
+gives the same and more for Prometheus (see [Monitoring](#monitoring)).
 
 ## Settings
 
@@ -27,6 +28,7 @@ timings and how much of the context is in use. `GET /metrics` gives the same and
 | `ARCANGEL_DFLASH2` | the DFlash2 draft model's folder (default: the installer's, `~/.local/share/arcangel/dflash2`, when it is there); `off` turns it off |
 | `ARCANGEL_GPU_SAMPLE` | `0` samples on the CPU (Python) instead of the GPU; the GPU is used for requests without `top_p` / `top_k` |
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
+| `ARCANGEL_MMPROJ`, `ARCANGEL_IMAGE_MAX_TOKENS` | Qwen4: the image projector GGUF, which turns image input on, and the most tokens an image may take (default 1024); see [vision.md](vision.md) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM) |
 | `ARCANGEL_CHUNK` | prompt chunk in tokens (default: the largest that fits, 2048 on the Pro B70 and 1024 elsewhere; bigger reads prompts faster on big chips, at some VRAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |

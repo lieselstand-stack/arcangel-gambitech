@@ -599,7 +599,8 @@ def test_metrics_only_listener_serves_no_api():
     try:
         assert urllib.request.urlopen(base + "/metrics").status == 200
         assert urllib.request.urlopen(base + "/health").status == 200
-        for path, data in (("/stats", None), ("/v1/models", None), ("/v1/chat/completions", b"{}"), ("/tokenize", b"{}")):
+        for path, data in (("/stats", None), ("/v1/models", None), ("/v1/chat/completions", b"{}"), ("/tokenize", b"{}"),
+                           ("/v1/cache/clear", b"{}")):
             with pytest.raises(urllib.error.HTTPError) as e:
                 urllib.request.urlopen(urllib.request.Request(base + path, data=data))
             assert e.value.code == 404, path
@@ -829,3 +830,52 @@ def test_the_bench_order_keeps_every_long_prompt_cached():
             e.read = list(e.tokens)
         if rep >= 2:
             assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}
+
+
+def test_clear_cache_drops_live_context_and_stashes():
+    e = _bare_engine()
+    long_p = list(range(1, 1100))  # >= Engine.STASH_MIN
+    assert _load(e, long_p) == len(long_p)
+    e.tokens = e.tokens + [42] * 5  # generation
+    e.read = list(e.tokens)
+    assert _load(e, [5, 6, 7]) == 3  # stashes long_p, leaves [5, 6, 7] live
+    assert len(e.stash) == 1 and set(e.stash_logits)
+    result = e.clear_cache()
+    assert result == {"cleared_tokens": 3, "dropped_stashes": 1}
+    assert e.tokens == [] and e.read == []
+    assert e.stash == [] and e.stash_logits == {}
+    assert e.prompt_len == 0 and e.prompt_logits is None
+    assert srv.Engine.SNAP_PROMPT not in e.lib.seq and set(e.lib.seq) == {srv.Engine.SNAP_ZERO}
+    assert _load(e, long_p) == len(long_p)  # the full prompt is read again after a clear
+
+
+def test_http_clear_cache_endpoint():
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    e = _bare_engine()
+    tok = StubTokenizer({}, make_specials())
+    s = make_server(e, tok)
+    s.version, s.lock, s.metrics = "9.9.9", threading.Lock(), srv.Metrics()
+    s.args.name, s.args.kv_bits = "test-model", 8
+    long_p = list(range(1, 1100))
+    assert _load(e, long_p) == len(long_p)
+    e.tokens = e.tokens + [42] * 5
+    e.read = list(e.tokens)
+    assert _load(e, [5, 6, 7]) == 3
+    with ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(s)) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/cache/clear"
+            req = urllib.request.Request(url, data=b"{}", method="POST")
+            with urllib.request.urlopen(req, timeout=5) as response:
+                assert response.status == 200
+                body = json.load(response)
+            assert body == {"status": "ok", "cleared_tokens": 3, "dropped_stashes": 1}
+            assert e.tokens == [] and e.stash == []
+        finally:
+            httpd.shutdown()
+            worker.join()

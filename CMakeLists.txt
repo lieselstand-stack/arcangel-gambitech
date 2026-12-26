@@ -110,7 +110,13 @@ endif()
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/qwen4.cpp src/qwen4_cpu.cpp src/qwen4_tp.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+target_sources(inkcore PRIVATE src/vision.cpp src/qwen4.cpp src/qwen4_cpu.cpp src/qwen4_tp.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+
+# Standalone CPU image encoder for the server's on-demand sidecar (server/images.py): no SYCL, no GPU.
+add_executable(ink-vision tools/vision_cli.cpp src/vision.cpp src/gguf_file.cpp)
+target_include_directories(ink-vision PRIVATE src)
+target_compile_options(ink-vision PRIVATE -O2 -Wall -Wextra)
+target_link_libraries(ink-vision PRIVATE pthread)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
