@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer
-from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtGui import QFont, QIcon, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -41,6 +41,8 @@ RUN_SH = ROOT / "server" / "run.sh"
 CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "arcangel-gambitech"
 STATE_FILE = CONF_DIR / "launcher.json"
 RUN_ENV = CONF_DIR / "run.env"
+LAUNCHER_ICON = ROOT / "icons" / "launcher.png"
+HEADER_LOGO_SIZE = 88
 
 # Sem caminhos fixos de maquina: o modelo/mmproj vem do launcher.json ou da
 # deteccao automatica (pasta de modelos, ARCANGEL_MODEL, Escolher...).
@@ -598,6 +600,13 @@ def find_assets():
     return None
 
 
+def launcher_icon():
+    """QIcon do launcher (vazio se o PNG ainda nao existir)."""
+    if LAUNCHER_ICON.is_file():
+        return QIcon(str(LAUNCHER_ICON))
+    return QIcon()
+
+
 def quote_env(value):
     s = str(value)
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -679,6 +688,9 @@ class LauncherWindow(QMainWindow):
         super().__init__()
         self.resize(1040, 840)
         self.setMinimumSize(920, 720)
+        icon = launcher_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
 
         self.lang = "pt"
         self.sliders = {}
@@ -705,8 +717,19 @@ class LauncherWindow(QMainWindow):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
-        # Header: status + buttons
+        # Header: icon + status + buttons
         header = QHBoxLayout()
+        self.logo_label = QLabel()
+        if LAUNCHER_ICON.is_file():
+            pix = QPixmap(str(LAUNCHER_ICON))
+            if not pix.isNull():
+                self.logo_label.setPixmap(pix.scaled(
+                    HEADER_LOGO_SIZE, HEADER_LOGO_SIZE,
+                    Qt.KeepAspectRatio, Qt.SmoothTransformation,
+                ))
+                self.logo_label.setFixedSize(HEADER_LOGO_SIZE, HEADER_LOGO_SIZE)
+                self.logo_label.setToolTip("ArcAngel Gambitech")
+                header.addWidget(self.logo_label)
         self.status_label = QLabel()
         self.status_label.setTextFormat(Qt.RichText)
         header.addWidget(self.status_label)
@@ -1537,6 +1560,9 @@ def main():
         return 0
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    icon = launcher_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     win = LauncherWindow()
     win.show()
     return app.exec()

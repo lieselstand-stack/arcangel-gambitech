@@ -8,6 +8,10 @@
 
 O launcher detecta automaticamente placa, modelo, `mmproj`, helper de visão, assets, servidor e biblioteca, mas não instala nem compila dependências. Ele precisa ficar na **raiz do repositório**, pois resolve os caminhos relativos a partir da própria pasta (`server/`, `build/`, `profiles/`, `cards.tsv`).
 
+## Ícone
+
+A interface usa `icons/launcher.png` como ícone da janela/aplicativo e como logo no cabeçalho.
+
 ## Requisitos
 
 - Python 3 com **PySide6** instalado no Python usado para abrir o launcher.
