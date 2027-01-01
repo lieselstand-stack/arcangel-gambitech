@@ -879,3 +879,133 @@ def test_http_clear_cache_endpoint():
         finally:
             httpd.shutdown()
             worker.join()
+
+
+# --------------------------------------------------------------------------------------------------
+# failed mutating operations: invalidate the session, block reuse, recover only through checked SNAP_ZERO
+
+class _FailingStepLib:
+    def __init__(self):
+        self.step_calls = 0
+        self.restore_calls = []
+        self.restore_rc = 0
+
+    def ink_step_argmax(self, h, tok, pos):
+        self.step_calls += 1
+        return -1
+
+    def ink_error(self):
+        return b"injected step failure"
+
+    def ink_restore(self, h, snap):
+        self.restore_calls.append(snap)
+        if snap == srv.Engine.SNAP_ZERO:
+            return self.restore_rc
+        return -1
+
+    def ink_drop(self, h, snap):
+        return 0
+
+
+def _engine_with_lib(lib):
+    e = srv.Engine.__new__(srv.Engine)
+    e.h = 1
+    e.n_ctx = 1 << 20
+    e.lib = lib
+    e.tokens = [10, 11]
+    e.prompt_len = 2
+    e.prompt_logits = np.ones(16, dtype=np.float32)
+    e._session_invalid = False
+    e._permanently_broken = False
+    e.has_alive = False
+    return e
+
+
+def test_failed_step_invalidates_and_blocks_reuse():
+    lib = _FailingStepLib()
+    e = _engine_with_lib(lib)
+    with pytest.raises(RuntimeError, match="injected step failure"):
+        e.step_argmax(12, 2)
+    assert e._session_invalid and not e._permanently_broken
+    assert e.tokens == [10, 11]  # Python bookkeeping is not cleared before a confirmed restore
+    with pytest.raises(RuntimeError, match="session state is invalid"):
+        e.step_argmax(12, 2)
+    assert lib.step_calls == 1  # the invalidated session never reaches C++ again
+    e.forget()
+    assert not e._session_invalid
+    assert e.tokens == [] and e.prompt_len == 0 and e.prompt_logits is None
+    assert lib.restore_calls == [srv.Engine.SNAP_ZERO]
+
+
+def test_load_prompt_recovers_an_invalid_session_through_snap_zero():
+    e = _bare_engine()
+    prompt = list(range(1, 50))
+    assert _load(e, prompt) == len(prompt)
+    # A failing step leaves the C++ side one token ahead of Python; the session is unusable as-is.
+    e.tokens = prompt + [99, 100]
+    e.read = list(e.tokens)
+    e.prompt_len = len(e.tokens)
+    e.prompt_logits = np.ones(16, dtype=np.float32)
+    e._session_invalid = True
+    assert _load(e, prompt) == len(prompt)  # SNAP_ZERO recovery, then a full checked prefill
+    assert not e._session_invalid
+    assert e.tokens == prompt
+
+
+def test_failed_snap_zero_restore_is_permanent_and_preserves_python_state():
+    lib = _FailingStepLib()
+    lib.restore_rc = -1
+    e = _engine_with_lib(lib)
+    e._session_invalid = True
+    e.has_alive = False
+    with pytest.raises(RuntimeError):
+        e.forget()
+    assert e._session_invalid and e._permanently_broken
+    assert e.broken()
+    assert e.tokens == [10, 11] and e.prompt_len == 2 and e.prompt_logits is not None
+    calls = len(lib.restore_calls)
+    with pytest.raises(RuntimeError, match="permanently broken"):
+        e.step_argmax(12, 2)
+    with pytest.raises(RuntimeError, match="permanently broken"):
+        e.load_prompt([1, 2, 3])
+    assert len(lib.restore_calls) == calls and lib.step_calls == 0
+
+
+def test_clear_cache_restore_failure_marks_broken_without_clearing():
+    e = _bare_engine()
+    e.has_alive = False
+    long_p = list(range(1, 1100))
+    assert _load(e, long_p) == len(long_p)
+    e.tokens = e.tokens + [42] * 5
+    e.read = list(e.tokens)
+    assert _load(e, [5, 6, 7]) == 3
+    del e.lib.seq[srv.Engine.SNAP_ZERO]  # SNAP_ZERO restore now returns -1
+    tokens, stash, stash_logits, prompt_logits = list(e.tokens), list(e.stash), dict(e.stash_logits), e.prompt_logits
+    with pytest.raises(RuntimeError):
+        e.clear_cache()
+    assert e._permanently_broken and e._session_invalid and e.broken()
+    assert e.tokens == tokens and e.stash == stash and e.stash_logits == stash_logits
+    assert e.prompt_len == 3 and e.prompt_logits is prompt_logits
+
+
+def test_failed_prompt_snapshot_save_invalidates_and_blocks_reuse():
+    e = _bare_engine()
+    prompt = list(range(1, 50))
+    calls = {"fail": False}
+    orig_save = e.lib.ink_save
+
+    def save(h, snap, pos):
+        if snap == srv.Engine.SNAP_PROMPT and not calls["fail"]:
+            calls["fail"] = True
+            e.lib.seq[snap] = [1, 2, 3]  # a partial/corrupt snapshot that must not be restored
+            return -1
+        return orig_save(h, snap, pos)
+
+    e.lib.ink_save = save
+    e.check = lambda rc: (_ for _ in ()).throw(RuntimeError("snapshot save failed")) if rc < 0 else rc
+    with pytest.raises(RuntimeError, match="snapshot save failed"):
+        e.load_prompt(prompt)
+    assert e._session_invalid and not e._permanently_broken
+    assert srv.Engine.SNAP_PROMPT not in e.lib.seq
+    assert _load(e, prompt) == len(prompt)  # next request recovers through SNAP_ZERO
+    assert not e._session_invalid
